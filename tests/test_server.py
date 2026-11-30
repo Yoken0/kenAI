@@ -276,6 +276,38 @@ class ServerTests(unittest.TestCase):
         st_ok, _, _ = self.post_json({"prompt": "ab", "max_new_tokens": 2})
         self.assertEqual(st_ok, 200)
 
+    def test_default_web_assets_are_served_with_strict_csp(self) -> None:
+        real_server = serve.create_server(self.engine, port=0)
+        real_thread = threading.Thread(target=real_server.serve_forever, daemon=True)
+        real_thread.start()
+        try:
+            port = real_server.actual_port
+            for path, mime in (
+                ("/", "text/html"),
+                ("/app.js", "application/javascript"),
+                ("/styles.css", "text/css"),
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", path)
+                    resp = conn.getresponse()
+                    body = resp.read().decode("utf-8")
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn(mime, resp.headers.get("Content-Type", ""))
+                    self.assertEqual(
+                        resp.headers.get("Content-Security-Policy"),
+                        "default-src 'self'",
+                    )
+                    if path == "/":
+                        self.assertIn('<script src="/app.js" defer></script>', body)
+                        self.assertNotIn("innerHTML", body)
+                finally:
+                    conn.close()
+        finally:
+            real_server.shutdown()
+            real_server.server_close()
+            real_thread.join(timeout=2)
+
     def test_startup_errors_for_missing_checkpoint_and_occupied_port(self) -> None:
         missing = self.root / "missing.pt"
         stderr = io.StringIO()

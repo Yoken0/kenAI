@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>kenAI — Local Text Completion</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <div class="page">
+      <header class="header">
+        <div>
+          <p class="eyebrow">Local Prototype Harness</p>
+          <h1>kenAI Text Completion</h1>
+          <p class="subtitle">
+            Continues the supplied text using your local character-level checkpoint.
+            This model is not instruction-tuned and is not a chat assistant.
+          </p>
+        </div>
+        <section class="model-card" aria-labelledby="model-heading">
+          <h2 id="model-heading">Loaded Model</h2>
+          <dl class="model-details">
+            <div>
+              <dt>Checkpoint</dt>
+              <dd id="model-checkpoint">Loading…</dd>
+            </div>
+            <div>
+              <dt>Training step</dt>
+              <dd id="model-step">—</dd>
+            </div>
+            <div>
+              <dt>Context window</dt>
+              <dd id="model-context">—</dd>
+            </div>
+            <div>
+              <dt>Vocabulary</dt>
+              <dd id="model-vocab">—</dd>
+            </div>
+            <div>
+              <dt>Device</dt>
+              <dd id="model-device">—</dd>
+            </div>
+          </dl>
+        </section>
+      </header>
+
+      <main class="workspace">
+        <section class="panel" aria-labelledby="prompt-heading">
+          <h2 id="prompt-heading">Prompt &amp; Settings</h2>
+          <form id="generate-form" novalidate>
+            <div class="field">
+              <div class="field-header">
+                <label for="prompt-input">Prompt</label>
+                <span id="prompt-count" class="hint" aria-live="polite">0 / 8,192 characters</span>
+              </div>
+              <textarea
+                id="prompt-input"
+                name="prompt"
+                rows="8"
+                spellcheck="false"
+                placeholder="ROMEO:"
+              ></textarea>
+              <p id="context-help" class="help">
+                Leave blank to seed with the vocabulary’s default character. Longer prompts stay in
+                the output, while each prediction reads the most recent context window.
+              </p>
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label for="max-new-tokens">New characters</label>
+                <input
+                  id="max-new-tokens"
+                  name="max_new_tokens"
+                  type="number"
+                  min="0"
+                  max="2000"
+                  step="1"
+                  value="400"
+                  required
+                />
+                <p class="help">This model uses one character per token (0–2,000).</p>
+              </div>
+              <div class="submit-wrap">
+                <button id="generate-button" class="btn btn-primary" type="submit">
+                  Generate
+                </button>
+              </div>
+            </div>
+
+            <details class="advanced">
+              <summary>Advanced sampling settings</summary>
+              <div class="advanced-grid">
+                <div class="field">
+                  <label for="temperature-input">Temperature</label>
+                  <input
+                    id="temperature-input"
+                    name="temperature"
+                    type="number"
+                    min="0.01"
+                    max="5"
+                    step="0.05"
+                    value="0.8"
+                    required
+                  />
+                  <p class="help">Finite value &gt; 0 and ≤ 5. Lower is more conservative.</p>
+                </div>
+
+                <div class="field">
+                  <label for="top-k-input">Top-k</label>
+                  <input
+                    id="top-k-input"
+                    name="top_k"
+                    type="number"
+                    min="1"
+                    max="100000"
+                    step="1"
+                    value="40"
+                  />
+                  <label class="checkbox-label" for="top-k-all">
+                    <input id="top-k-all" type="checkbox" />
+                    <span>All characters (disable top-k filtering)</span>
+                  </label>
+                </div>
+
+                <div class="field">
+                  <label for="seed-input">Seed</label>
+                  <div class="seed-row">
+                    <input
+                      id="seed-input"
+                      name="seed"
+                      type="number"
+                      min="0"
+                      max="2147483647"
+                      step="1"
+                      value="1337"
+                      required
+                    />
+                    <button id="random-seed-button" class="btn btn-secondary" type="button">
+                      Random
+                    </button>
+                  </div>
+                  <p class="help">Integer from 0 to 2,147,483,647.</p>
+                </div>
+              </div>
+            </details>
+          </form>
+
+          <div
+            id="working-banner"
+            class="status-banner"
+            role="status"
+            aria-live="polite"
+            hidden
+          >
+            <span class="spinner" aria-hidden="true"></span>
+            <span>Generating continuation on the local model…</span>
+          </div>
+
+          <div id="error-banner" class="error-banner" role="alert" hidden>
+            <strong id="error-title">Request failed</strong>
+            <p id="error-message"></p>
+            <p id="error-details" class="error-details" hidden></p>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="output-heading">
+          <div class="output-header">
+            <h2 id="output-heading">Result</h2>
+            <p id="result-meta" class="hint">No completion generated yet.</p>
+          </div>
+
+          <div id="fallback-note" class="note-banner" hidden></div>
+
+          <div class="output-box" tabindex="0" aria-label="Generated text">
+            <pre id="output-pre" class="output-text"><span id="output-empty" class="placeholder">Generated text will appear here.</span><span id="output-prompt" class="prompt-part"></span><span id="output-completion" class="completion-part"></span></pre>
+          </div>
+
+          <div class="actions">
+            <button id="copy-button" class="btn btn-secondary" type="button" disabled>
+              Copy full text
+            </button>
+            <button id="continue-button" class="btn btn-secondary" type="button" disabled>
+              Continue from result
+            </button>
+            <button id="download-txt-button" class="btn btn-secondary" type="button" disabled>
+              Download .txt
+            </button>
+            <button id="download-json-button" class="btn btn-secondary" type="button" disabled>
+              Download .json
+            </button>
+          </div>
+          <p id="action-status" class="hint" role="status" aria-live="polite"></p>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>
