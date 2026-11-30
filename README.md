@@ -128,6 +128,33 @@ This example has **826,368 parameters** and completed **2,000 training steps** o
 
 See the [generated sample](runs/shakespeare/sample.txt) and [training measurements](runs/shakespeare/metrics.jsonl). The example demonstrates the training pipeline; it has not learned anyone’s personal writing style.
 
+### Or use the local browser interface
+
+Start the loopback HTTP service with your chosen checkpoint (defaults to `runs/shakespeare/best.pt` on `127.0.0.1:8765`), then open the printed URL in your browser:
+
+```bash
+.venv/bin/python -m kenai.serve
+```
+
+To choose a different checkpoint, device, thread count, or port:
+
+```bash
+.venv/bin/python -m kenai.serve \
+  --checkpoint runs/shakespeare/best.pt \
+  --device auto \
+  --threads 4 \
+  --port 8765
+```
+
+The checkpoint loads once at startup and stays in memory across generations. The interface performs text completion (not chat), labels generation length in characters (`0–2,000`), exposes temperature, top-k (including an **All characters** toggle), and seed controls, supports **Continue from result**, and lets you copy or export the result as `.txt` or `.json`.
+
+Troubleshooting:
+- **Checkpoint not found / invalid:** verify `--checkpoint` points to an existing `.pt` file produced by `kenai.train`.
+- **Port already in use:** pass another port such as `--port 8766` (or stop the process using `8765`).
+- **Unsupported characters:** the prompt includes characters outside the checkpoint’s training vocabulary; remove or replace the listed characters.
+- **Model is busy (HTTP 409):** only one generation runs at a time; wait for the active request to finish and click **Generate** again.
+- **Reloading newly trained weights:** restart `kenai.serve` after training a new checkpoint.
+
 ## Use your own writing
 
 To experiment with a personal style, collect examples as UTF-8 `.txt` or `.md` files. Choose text representative of the writing you want to generate, and remove unwanted boilerplate or pasted material.
@@ -175,6 +202,7 @@ Explore the remaining settings with:
 ```bash
 .venv/bin/python -m kenai.train --help
 .venv/bin/python -m kenai.generate --help
+.venv/bin/python -m kenai.serve --help
 ```
 
 ## Continue on another machine
@@ -192,7 +220,10 @@ Checkpoints store model weights, optimizer state, vocabulary, and step count. Te
 | [tokenizer.py](kenai/tokenizer.py) | Building a vocabulary and converting between text and character IDs. |
 | [model.py](kenai/model.py) | Embeddings, attention, Transformer blocks, prediction loss, and sampling. |
 | [train.py](kenai/train.py) | Batching, optimization, validation, and checkpoints. |
-| [generate.py](kenai/generate.py) | Loading a trained model and continuing a prompt. |
+| [generate.py](kenai/generate.py) | Command-line generation wrapper around the shared inference layer. |
+| [inference.py](kenai/inference.py) | Load-once checkpoint validation, metadata, and structured generation. |
+| [serve.py](kenai/serve.py) | Loopback HTTP service, input validation, and single-generation lock. |
+| [web/](kenai/web/index.html) | Local browser text-completion interface (`index.html`, `app.js`, `styles.css`). |
 | [prepare.py](kenai/prepare.py) | Combining your writing into a training corpus. |
 
 The tests check causal attention, gradient flow, learning a small pattern, tokenizer round trips, checkpoint loading, CPU resumption, and corpus integrity.

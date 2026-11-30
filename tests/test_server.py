@@ -1,9 +1,11 @@
 """Integration and contract tests for the local HTTP inference service."""
 
 import http.client
+from html.parser import HTMLParser
 import io
 import json
 from pathlib import Path
+import re
 import socket
 import tempfile
 import threading
@@ -307,6 +309,44 @@ class ServerTests(unittest.TestCase):
             real_server.shutdown()
             real_server.server_close()
             real_thread.join(timeout=2)
+
+    def test_web_ui_dom_ids_labels_and_text_only_safety(self) -> None:
+        web_dir = serve.DEFAULT_WEB_DIR
+        html_text = (web_dir / "index.html").read_text(encoding="utf-8")
+        js_text = (web_dir / "app.js").read_text(encoding="utf-8")
+
+        ids: set[str] = set()
+        label_targets: list[str] = []
+
+        class Inspector(HTMLParser):
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                attr_map = dict(attrs)
+                if "id" in attr_map and attr_map["id"]:
+                    ids.add(attr_map["id"])
+                if tag == "label" and "for" in attr_map and attr_map["for"]:
+                    label_targets.append(attr_map["for"])
+                for key in attr_map:
+                    if key.lower().startswith("on"):
+                        raise AssertionError(f"Inline event handler not allowed: {key}")
+                if tag == "script" and "src" not in attr_map:
+                    raise AssertionError("Inline <script> not allowed under strict CSP")
+                if tag == "style":
+                    raise AssertionError("Inline <style> not allowed under strict CSP")
+
+        Inspector().feed(html_text)
+        for target in label_targets:
+            self.assertIn(target, ids, f"Label target missing id: {target}")
+
+        referenced_ids = set(re.findall(r'getElementById\("([^"]+)"\)', js_text))
+        self.assertTrue(referenced_ids)
+        self.assertTrue(
+            referenced_ids.issubset(ids),
+            f"Missing DOM IDs referenced by app.js: {referenced_ids - ids}",
+        )
+        self.assertNotIn("innerHTML", js_text)
+        self.assertNotIn("document.write", js_text)
+        self.assertNotIn("localStorage", js_text)
+        self.assertNotIn("sessionStorage", js_text)
 
     def test_startup_errors_for_missing_checkpoint_and_occupied_port(self) -> None:
         missing = self.root / "missing.pt"
