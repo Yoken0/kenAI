@@ -3,37 +3,58 @@
 import argparse
 from pathlib import Path
 
-import torch
-
-from .model import GPT, GPTConfig
-from .runtime import choose_device, configure_threads
-from .tokenizer import CharTokenizer
+from .inference import (
+    DEFAULT_CHECKPOINT,
+    DEFAULT_DEVICE,
+    DEFAULT_MAX_NEW_TOKENS,
+    DEFAULT_SEED,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_THREADS,
+    DEFAULT_TOP_K,
+    GenerationRequest,
+    InferenceEngine,
+)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, default=Path("runs/shakespeare/best.pt"))
-    parser.add_argument("--prompt", default="", help="Text to continue; use characters found in your corpus")
-    parser.add_argument("--tokens", type=int, default=400, help="New characters to generate")
-    parser.add_argument("--temperature", type=float, default=0.8)
-    parser.add_argument("--top-k", type=int, default=40)
-    parser.add_argument("--seed", type=int, default=1337)
-    parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
-    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
+    parser.add_argument(
+        "--prompt",
+        default="",
+        help="Text to continue; use characters found in your corpus",
+    )
+    parser.add_argument(
+        "--tokens",
+        type=int,
+        default=DEFAULT_MAX_NEW_TOKENS,
+        help="New characters to generate",
+    )
+    parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
+    parser.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument(
+        "--device",
+        choices=["auto", "cpu", "mps", "cuda"],
+        default=DEFAULT_DEVICE,
+    )
+    parser.add_argument("--threads", type=int, default=DEFAULT_THREADS)
     args = parser.parse_args()
     try:
-        configure_threads(args.threads)
-        device = choose_device(args.device)
-        checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-        tokenizer = CharTokenizer.from_dict(checkpoint["tokenizer"])
-        model = GPT(GPTConfig(**checkpoint["config"]))
-        model.load_state_dict(checkpoint["model"])
-        model.to(device).eval()
-        torch.manual_seed(args.seed)
-        prompt = args.prompt or ("\n" if "\n" in tokenizer.chars else tokenizer.chars[0])
-        tokens = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long, device=device)
-        result = model.generate(tokens, args.tokens, args.temperature, args.top_k)
-        print(tokenizer.decode(result[0].tolist()))
+        engine = InferenceEngine.from_checkpoint(
+            args.checkpoint,
+            device=args.device,
+            threads=args.threads,
+        )
+        request = GenerationRequest(
+            prompt=args.prompt,
+            max_new_tokens=args.tokens,
+            temperature=args.temperature,
+            top_k=args.top_k,
+            seed=args.seed,
+        )
+        result = engine.generate(request)
+        print(result.text)
     except (ValueError, OSError, KeyError) as exc:
         parser.exit(2, f"Generation error: {exc}\n")
 
