@@ -201,17 +201,46 @@ All paths below are planned unless already present:
 
 **First implementation task:** establish the evaluation contract and dataset manifest, then build the BPE/data pipeline with tests. Keep this milestone bounded; no large download or paid training run is needed to start it.
 
-## 10. Progress record
+## 10. Pike integration: use kenAI as Pike's model
+
+[Pike](https://github.com/Yoken0/Pike) is a document-research workspace: a React client and an Express API that ingest documents, retrieve relevant passages, and answer questions grounded in them. Today every AI call goes to Google Gemini through `server/services/gemini.ts`:
+
+| Pike function | Used for | What kenAI needs to replace it |
+| --- | --- | --- |
+| `generateChatResponse(messages, userId, context)` | Answers, given chat history, a system prompt, and retrieved passages | A chat-format endpoint, a context window that fits the passages, and instruction tuning |
+| `generateEmbedding` / `generateEmbeddings` | Vectors for semantic search over uploaded documents | A separate embedding model at first (see below) |
+| `generateTitle(content, userId)` | A 3–6 word conversation title | A short completion, or a simple fallback such as the first words of the question |
+
+The goal is to make Pike run on kenAI as an alternative to Gemini, selected by configuration, so the two can be compared on the same documents and questions. This track can start now and run alongside the scaling stages. Early versions will answer much worse than Gemini; the point is a working end-to-end system that improves as kenAI does.
+
+**Capability gaps to close.** The current kenAI checkpoints are base models. They continue text but have not been taught to follow instructions or answer questions. Their context is 256 tokens (about 1,000 characters), while Pike's prompt with five retrieved passages is likely 1,000–2,000 tokens or more. Their hidden states have not been trained as retrieval embeddings.
+
+| Phase | Work | Completion check |
+| --- | --- | --- |
+| P1 — kenAI inference server | Add `kenai/serve.py`, building on `kenai/playground.py`: a local HTTP API with a completion endpoint and a chat endpoint that applies a chat template, a health endpoint reporting the checkpoint, step, and context length, and request limits. Bind to localhost by default. | Integration tests cover chat formatting, prompt truncation to the context window, limits, and errors; a Pike-shaped request returns text. |
+| P2 — Provider abstraction in Pike | Move Pike's AI calls behind one interface (`chat`, `embed`, `title`) with `gemini` and `kenai` implementations, chosen by `AI_PROVIDER`, with `KENAI_URL` for the server. Keep embeddings on Gemini or a small local embedding model at first; changing embedding providers means re-embedding stored documents, because vector sizes differ. Keep per-user rate limits for the local model; they protect CPU and GPU time instead of an API budget. | Pike runs end to end with `AI_PROVIDER=kenai`; existing Gemini behavior is unchanged; `npm run check` passes. |
+| P3 — Longer context | Train a model with a 2,048-token context, either a new run or continued training with resized position embeddings. Truncate retrieved passages on Pike's side to fit what the server reports. | Validation loss at long positions is measured; Pike prompts fit without silent truncation. |
+| P4 — Chat and grounded-answer tuning | Add chat special tokens (for example `<|user|>`, `<|assistant|>`) and fine-tune on permissively licensed instruction and grounded question-answering data, including examples where the answer is "not in the documents". | A held-out grounded-QA set improves (answers use the supplied passages and admit when information is missing), and base validation loss does not regress unacceptably. |
+| P5 — Side-by-side evaluation | Run a fixed set of documents and questions through Pike with Gemini and with kenAI; record answer quality, groundedness, latency, and cost. | A dated report shows where kenAI stands against Gemini and which gap to work on next. |
+
+P1 and P2 are engineering work that can be done with today's checkpoints. P3 and P4 are training work; P4 brings forward a small-scale version of stage 6 (instruction tuning). Hosting kenAI for a deployed Pike also needs a server with enough memory: a 36M-parameter model is about 145 MB in fp32 and runs on CPU, but larger checkpoints will need a GPU host.
+
+## 11. Progress record
 
 - [x] Character-model prototype trained and published.
 - [x] Capability roadmap and research references documented.
 - [ ] Initial cloud budget selected.
 - [ ] Evaluation protocol and broader audit frozen.
-- [ ] BPE tokenizer and corpus pipeline implemented.
+- [x] BPE tokenizer and corpus pipeline implemented.
 - [ ] Local subword-model milestone completed.
 - [ ] Single-GPU CUDA campaign measured.
 - [ ] Distributed pilot validated.
 - [ ] Final candidate funded and trained.
 - [ ] GPT-3-level capability demonstrated under the stated evaluation protocol.
+- [ ] Pike P1: kenAI inference server with chat endpoint.
+- [ ] Pike P2: Pike runs with `AI_PROVIDER=kenai`.
+- [ ] Pike P3: 2,048-token context model trained.
+- [ ] Pike P4: chat and grounded-answer tuning evaluated.
+- [ ] Pike P5: Gemini vs kenAI comparison report published.
 
 Update this record with links to measured results as work lands. A larger parameter count, lower training loss, or polished interface alone does not complete the final objective.
