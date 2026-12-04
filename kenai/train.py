@@ -5,6 +5,7 @@
 """
 
 import argparse
+import contextlib
 from dataclasses import asdict
 import hashlib
 import json
@@ -26,6 +27,9 @@ PRESETS = {
     "studio": dict(block_size=256, n_embd=256, n_head=8, n_layer=6),
     # For BPE token datasets: about 17M parameters with an 8K vocabulary.
     "base": dict(block_size=256, n_embd=384, n_head=6, n_layer=6),
+    # About 36M parameters with an 8K vocabulary; input and output embeddings
+    # share weights. Roughly 10,600 tokens/s on an M2 Pro at batch size 32.
+    "medium": dict(block_size=256, n_embd=512, n_head=8, n_layer=10, tie_weights=True),
 }
 
 
@@ -43,10 +47,10 @@ def load_corpus(data_path, saved_tokenizer, expected_digest=None):
         tokenizer = load_tokenizer(saved_tokenizer or meta["tokenizer"])
         splits = {}
         for name in ("train", "validation"):
-            ids = np.fromfile(data_path / f"{name}.bin", dtype=np.uint16)
+            ids = np.memmap(data_path / f"{name}.bin", dtype=np.uint16, mode="r")
             if len(ids) != meta["tokens"][name]:
                 raise ValueError(f"{name}.bin has {len(ids):,} tokens; meta.json expects {meta['tokens'][name]:,}.")
-            splits[name] = torch.from_numpy(ids.astype(np.int32))
+            splits[name] = ids
         digest = hashlib.sha256(json.dumps(meta["sha256"], sort_keys=True).encode("utf-8")).hexdigest()
         if expected_digest and digest != expected_digest:
             raise ValueError("Corpus changed since this checkpoint. Start a new run for new writing.")
@@ -61,26 +65,53 @@ def load_corpus(data_path, saved_tokenizer, expected_digest=None):
     return tokenizer, {"train": tokens[:boundary], "validation": tokens[boundary:]}, digest, "characters"
 
 
-def learning_rate_at(step, base, schedule, warmup_steps, total_steps, min_ratio=0.1):
-    """Linear warmup, then either a constant rate or a cosine decay to min_ratio * base."""
+def learning_rate_at(step, base, schedule, warmup_steps, total_steps, min_ratio=0.1, decay_fraction=0.2):
+    """Learning rate for one step, after a linear warmup.
+
+    constant: stay at base.
+    cosine:   decay along a cosine to min_ratio * base by total_steps.
+    wsd:      warmup-stable-decay. Hold base, then decay linearly to
+              min_ratio * base over the final decay_fraction of the steps.
+              Extending a run during the stable phase changes nothing
+              already trained, unlike stretching a cosine.
+    """
     if step < warmup_steps:
         return base * (step + 1) / warmup_steps
     if schedule == "constant":
         return base
+    if schedule == "wsd":
+        decay_steps = max(1, int(decay_fraction * total_steps))
+        decay_start = total_steps - decay_steps
+        if step < decay_start:
+            return base
+        progress = min(1.0, (step - decay_start) / decay_steps)
+        return base * (1 - (1 - min_ratio) * progress)
     progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
     return base * (min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
 
 
 def get_batch(data, block_size, batch_size, device, generator):
-    # y is x shifted one character ahead: every position predicts the next one.
+    # y is x shifted one token ahead: every position predicts the next one.
     starts = torch.randint(len(data) - block_size, (batch_size,), generator=generator)
+    if isinstance(data, np.ndarray):
+        # Token files are read from disk on demand rather than copied into memory.
+        windows = np.stack([data[i:i + block_size + 1] for i in starts.tolist()]).astype(np.int64)
+        batch = torch.from_numpy(windows)
+        return batch[:, :-1].to(device), batch[:, 1:].to(device)
     x = torch.stack([data[i:i + block_size] for i in starts])
     y = torch.stack([data[i + 1:i + block_size + 1] for i in starts])
     return x.to(device).long(), y.to(device).long()
 
 
+def autocast(device, precision):
+    """bf16 runs matrix math in 16-bit on the GPU; weights and optimizer stay 32-bit."""
+    if precision == "bf16":
+        return torch.autocast(device_type=device, dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
 @torch.no_grad()
-def evaluate(model, splits, batch_size, device, batches, seed):
+def evaluate(model, splits, batch_size, device, batches, seed, precision="fp32"):
     model.eval()
     # Fixed held-out windows make loss at different steps comparable.
     generator = torch.Generator().manual_seed(seed)
@@ -89,8 +120,9 @@ def evaluate(model, splits, batch_size, device, batches, seed):
         total = 0.0
         for _ in range(batches):
             x, y = get_batch(data, model.config.block_size, batch_size, device, generator)
-            _, loss = model(x, y)
-            total += loss.item()
+            with autocast(device, precision):
+                _, loss = model(x, y)
+            total += loss.float().item()
         losses[name] = total / batches
     model.train()
     return losses
@@ -152,8 +184,15 @@ def train(args):
     warmup_steps = warmup_steps if warmup_steps is not None else previous.get("warmup_steps", 0)
     if batch_size < 1 or not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError("batch-size and learning-rate must be positive and finite")
-    if schedule not in ("constant", "cosine") or warmup_steps < 0:
-        raise ValueError("lr-schedule must be constant or cosine, and warmup-steps nonnegative")
+    decay_fraction = getattr(args, "decay_fraction", None)
+    decay_fraction = decay_fraction if decay_fraction is not None else previous.get("decay_fraction", 0.2)
+    precision = getattr(args, "precision", None) or previous.get("precision", "fp32")
+    if schedule not in ("constant", "cosine", "wsd") or warmup_steps < 0:
+        raise ValueError("lr-schedule must be constant, cosine, or wsd, and warmup-steps nonnegative")
+    if not 0 < decay_fraction <= 1:
+        raise ValueError("decay-fraction must be in (0, 1]")
+    if precision not in ("fp32", "bf16"):
+        raise ValueError("precision must be fp32 or bf16")
     start_step = checkpoint["step"] if checkpoint else 0
     if args.steps <= start_step:
         raise ValueError(f"--steps is the total target; choose a value larger than the saved step {start_step}.")
@@ -182,10 +221,12 @@ def train(args):
         best = float("inf")
     print(f"Device: {device} | Parameters: {model.num_parameters():,} | Vocabulary: {tokenizer.vocab_size:,} | Dropout: {config.dropout}", flush=True)
     print(f"Training: {len(splits['train']):,} {unit} | Validation: {len(splits['validation']):,} | Context: {config.block_size}", flush=True)
-    print(f"Learning rate: {learning_rate:g} ({schedule}, warmup {warmup_steps}) | Batch: {batch_size}", flush=True)
+    decay_note = f", final {decay_fraction:.0%} decays" if schedule == "wsd" else ""
+    print(f"Learning rate: {learning_rate:g} ({schedule}, warmup {warmup_steps}{decay_note}) | Batch: {batch_size} | Precision: {precision}", flush=True)
     print(f"Run: {out} | Step {start_step} → {args.steps}. Ctrl+C saves your progress.", flush=True)
     training = {"seed": seed, "batch_size": batch_size, "learning_rate": learning_rate,
-                "lr_schedule": schedule, "warmup_steps": warmup_steps}
+                "lr_schedule": schedule, "warmup_steps": warmup_steps,
+                "decay_fraction": decay_fraction, "precision": precision}
     step = start_step
     started = time.monotonic()
 
@@ -199,7 +240,7 @@ def train(args):
 
     def record_evaluation():
         nonlocal best
-        losses = evaluate(model, splits, batch_size, device, args.eval_batches, seed + 1)
+        losses = evaluate(model, splits, batch_size, device, args.eval_batches, seed + 1, precision)
         if not all(math.isfinite(loss) for loss in losses.values()):
             raise ValueError("Loss is not finite. Try a lower learning rate in a new run.")
         improved = losses["validation"] < best
@@ -222,10 +263,12 @@ def train(args):
         model.train()
         while step < args.steps:
             for group in optimizer.param_groups:
-                group["lr"] = learning_rate_at(step, learning_rate, schedule, warmup_steps, args.steps)
+                group["lr"] = learning_rate_at(step, learning_rate, schedule, warmup_steps, args.steps,
+                                               decay_fraction=decay_fraction)
             x, y = get_batch(splits["train"], config.block_size, batch_size, device, generator)
             optimizer.zero_grad(set_to_none=True)
-            _, loss = model(x, y)
+            with autocast(device, precision):
+                _, loss = model(x, y)
             if not torch.isfinite(loss).item():
                 raise ValueError("Training loss is not finite. Try a lower learning rate in a new run.")
             loss.backward()
@@ -250,7 +293,12 @@ def main():
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--block-size", type=int)
     parser.add_argument("--learning-rate", type=float)
-    parser.add_argument("--lr-schedule", choices=["constant", "cosine"], help="cosine decays to 10%% of the rate by --steps (default: constant)")
+    parser.add_argument("--lr-schedule", choices=["constant", "cosine", "wsd"],
+                        help="cosine decays to 10%% of the rate by --steps; wsd holds the rate, then decays over "
+                             "the final --decay-fraction of steps (default: constant)")
+    parser.add_argument("--decay-fraction", type=float, help="wsd only: share of steps spent decaying (default: 0.2)")
+    parser.add_argument("--precision", choices=["fp32", "bf16"],
+                        help="bf16 runs matrix math in 16-bit on supported GPUs (default: fp32)")
     parser.add_argument("--warmup-steps", type=int, help="Steps to ramp the learning rate up from zero (default: 0)")
     parser.add_argument("--dropout", type=float, help="New runs only (default: 0.1). Higher values slow memorization of small corpora")
     parser.add_argument("--eval-every", type=int, default=100)

@@ -181,38 +181,55 @@ Explore the remaining settings with:
 
 Tiny Shakespeare is about 1 MB, so a model of a few million parameters learns what it can in minutes and then starts memorizing it: training loss keeps falling while validation loss rises. More text is the fix. This workflow uses [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (ODC-By 1.0), educational web pages filtered for quality, and a byte-level BPE tokenizer implemented in [bpe.py](kenai/bpe.py).
 
-**1. Download one FineWeb-Edu file** (about 2.1 GB, pinned to a dataset revision):
+**1. Download FineWeb-Edu files.** The `sample-10BT` set has 14 files of about 2.1 GB each, roughly 726,000 documents or 900M tokens per file. Pin a dataset revision so the data cannot change underneath you:
 
 ```bash
 mkdir -p data/fineweb-edu
-curl -L -o data/fineweb-edu/000_00000.parquet \
-  "https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/resolve/87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/10BT/000_00000.parquet"
+REV=87f09149ef4734204d70ed1d046ddc9ca3f2b8f9
+for n in 001 002; do
+  curl -L -o data/fineweb-edu/${n}_00000.parquet \
+    "https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/resolve/$REV/sample/10BT/${n}_00000.parquet"
+done
 ```
 
-**2. Build token files.** This reads documents until the character limit, holds out the last 0.5% of documents for validation, trains an 8,192-token BPE vocabulary on 30M training characters, and encodes everything with all CPU cores:
+**2. Build token files.** Documents are streamed, so the corpus can be larger than memory. The first `--validation-docs` documents are held out for validation, an 8,192-token BPE vocabulary is trained on the next 30M characters, and everything is encoded with all CPU cores:
 
 ```bash
-.venv/bin/python -m kenai.dataset --parquet data/fineweb-edu/000_00000.parquet \
-  --out data/fineweb-edu-1700m --max-chars 1700000000 --vocab-size 8192
+.venv/bin/python -m kenai.dataset \
+  --parquet data/fineweb-edu/001_00000.parquet data/fineweb-edu/002_00000.parquet \
+  --out data/fineweb-edu-2files --max-chars 100000000000 --validation-docs 1500
 ```
 
-On an M2 Pro this takes about a minute and produces about 438M training tokens (about 3.9 characters per token). `--text` accepts your own `.txt`/`.md` files instead, one document per file.
+On an M2 Pro this takes about 2.5 minutes and produces about 1.78B training tokens (about 3.9 characters per token, 3.3 GB on disk). Training reads the token files from disk on demand, so they do not need to fit in memory. `--text` accepts your own `.txt`/`.md` files instead, one document per file.
 
-**3. Train.** The `base` preset has about 17M parameters with an 8K vocabulary. A cosine learning-rate schedule warms up, then decays to 10% of the rate by the final step:
+**3. Size the model to the time you have.** A common rule of thumb from the Chinchilla scaling study is about 20 training tokens per parameter. Measured on an M2 Pro (32 GB, PyTorch 2.15), batch size 32, context 256:
+
+| Preset | Parameters | Tokens/second | Tokens in 19 hours | Tokens per parameter |
+| --- | ---: | ---: | ---: | ---: |
+| `base` | 17M | ~25,600 | ~1.75B | ~100 |
+| `medium` | 36M | ~10,600 | ~730M | ~20 |
+
+For an overnight run of about 19 hours, `medium` is the better fit; `base` would be trained far past the point where extra tokens help much.
+
+**4. Train.** The `medium` preset shares one matrix between the input embeddings and the output layer (weight tying). The `wsd` (warmup-stable-decay) schedule warms up, holds the learning rate, then decays it linearly to 10% over the final `--decay-fraction` of steps:
 
 ```bash
-.venv/bin/python -m kenai.train --data data/fineweb-edu-1700m --out runs/fineweb-base \
-  --preset base --batch-size 32 --learning-rate 6e-4 \
-  --lr-schedule cosine --warmup-steps 1000 --dropout 0.0 \
-  --steps 52000 --eval-every 1000 --eval-batches 20
+.venv/bin/python -m kenai.train --data data/fineweb-edu-2files --out runs/fineweb-medium \
+  --preset medium --batch-size 32 --learning-rate 6e-4 \
+  --lr-schedule wsd --warmup-steps 2000 --decay-fraction 0.2 --dropout 0.0 \
+  --steps 88000 --eval-every 1000 --eval-batches 20
 ```
 
-Each step covers 32 × 256 tokens. On an M2 Pro (32 GB), a step takes about 0.37 seconds, so 52,000 steps take about 5.5 hours and see about 426M tokens, close to one pass over the data. With that much fresh text, the model has little chance to memorize, so dropout is set to 0. Use `--dropout` (default 0.1) to raise it for small corpora that are repeated many times. The cosine schedule is fitted to `--steps`: resuming with a larger target stretches the remaining decay.
+Each step covers 32 × 256 tokens and takes about 0.78 seconds, so 88,000 steps take about 19 hours and see about 720M tokens, less than half of the data. With that much fresh text, the model has little chance to memorize, so dropout is set to 0. Use `--dropout` (default 0.1) to raise it for small corpora that are repeated many times.
 
-**4. Generate.** With no `--prompt`, a BPE model starts a new document. `--tokens` counts word pieces rather than characters:
+With `wsd`, `--steps` can be changed on resume during the flat phase without disturbing what was already trained. Resuming with a smaller target starts the decay sooner. A `cosine` schedule (`--lr-schedule cosine`) is fitted to `--steps` instead: resuming with a larger target pushes the learning rate back up, and validation loss rises for a while before falling again.
+
+**Speed options, measured on Apple MPS.** `--precision bf16` runs matrix math in 16-bit, and the `fused_attention` model setting uses PyTorch's fused attention kernel. Both are usually faster on NVIDIA GPUs, but on an M2 Pro they were slower: bf16 by 33-40% and fused attention by 3-9%. Both are off by default; benchmark before enabling them on other hardware.
+
+**5. Generate.** With no `--prompt`, a BPE model starts a new document. `--tokens` counts word pieces rather than characters:
 
 ```bash
-.venv/bin/python -m kenai.generate --checkpoint runs/fineweb-base/best.pt \
+.venv/bin/python -m kenai.generate --checkpoint runs/fineweb-medium/best.pt \
   --prompt "The history of science" --tokens 200
 ```
 

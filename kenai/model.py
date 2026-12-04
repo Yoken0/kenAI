@@ -16,6 +16,13 @@ class GPTConfig:
     n_head: int = 4
     n_layer: int = 4
     dropout: float = 0.1
+    # Same math as the explicit attention below, computed by PyTorch's fused
+    # kernel. Usually faster on CUDA; measured 3-9% slower on Apple MPS
+    # (M2 Pro, PyTorch 2.15), so it is off by default.
+    fused_attention: bool = False
+    # Share one matrix between the input token embedding and the output layer.
+    # Off by default so checkpoints saved without tying still load correctly.
+    tie_weights: bool = False
 
     def __post_init__(self) -> None:
         for name in ("vocab_size", "block_size", "n_embd", "n_head", "n_layer"):
@@ -39,6 +46,8 @@ class CausalSelfAttention(nn.Module):
         super().__init__()
         self.n_head = config.n_head
         self.head_size = config.n_embd // config.n_head
+        self.fused = config.fused_attention
+        self.dropout = config.dropout
         self.qkv = nn.Linear(config.n_embd, 3 * config.n_embd)
         self.projection = nn.Linear(config.n_embd, config.n_embd)
         self.attention_dropout = nn.Dropout(config.dropout)
@@ -61,12 +70,19 @@ class CausalSelfAttention(nn.Module):
             ).transpose(1, 2)
 
         query, key, value = map(split_heads, (query, key, value))
-        scores = (query @ key.transpose(-2, -1)) / math.sqrt(self.head_size)
-        scores = scores.masked_fill(
-            ~self.causal_mask[:sequence_length, :sequence_length], float("-inf")
-        )
-        weights = self.attention_dropout(F.softmax(scores, dim=-1))
-        output = weights @ value
+        if self.fused:
+            # One kernel for scores, causal mask, softmax, dropout, and averaging.
+            output = F.scaled_dot_product_attention(
+                query, key, value, is_causal=True,
+                dropout_p=self.dropout if self.training else 0.0,
+            )
+        else:
+            scores = (query @ key.transpose(-2, -1)) / math.sqrt(self.head_size)
+            scores = scores.masked_fill(
+                ~self.causal_mask[:sequence_length, :sequence_length], float("-inf")
+            )
+            weights = self.attention_dropout(F.softmax(scores, dim=-1))
+            output = weights @ value
         output = output.transpose(1, 2).contiguous().view(
             batch_size, sequence_length, embedding_size
         )
@@ -110,6 +126,8 @@ class GPT(nn.Module):
         self.final_norm = nn.LayerNorm(config.n_embd)
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
         self.apply(self._initialize_weights)
+        if config.tie_weights:
+            self.lm_head.weight = self.token_embedding.weight
 
     @staticmethod
     def _initialize_weights(module: nn.Module) -> None:

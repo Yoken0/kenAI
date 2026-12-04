@@ -16,6 +16,7 @@ import torch
 from kenai import generate
 from kenai.bpe import BPETokenizer
 from kenai.dataset import build
+from kenai.model import GPT, GPTConfig
 from kenai.tokenizer import CharTokenizer, load_tokenizer
 from kenai.train import PRESETS, learning_rate_at, train
 
@@ -80,6 +81,16 @@ class LearningRateTests(unittest.TestCase):
         self.assertEqual(learning_rate_at(50, 0.3, "constant", 0, 100), 0.3)
         self.assertTrue(math.isclose(learning_rate_at(500, 1.0, "cosine", 10, 110), 0.1))
 
+    def test_warmup_stable_decay(self) -> None:
+        # 100 steps, final 20% decays linearly from 1.0 to 0.1.
+        self.assertAlmostEqual(learning_rate_at(4, 1.0, "wsd", 5, 100), 1.0)
+        self.assertAlmostEqual(learning_rate_at(50, 1.0, "wsd", 5, 100), 1.0)
+        self.assertAlmostEqual(learning_rate_at(79, 1.0, "wsd", 5, 100), 1.0)
+        self.assertAlmostEqual(learning_rate_at(90, 1.0, "wsd", 5, 100), 0.55)
+        self.assertAlmostEqual(learning_rate_at(100, 1.0, "wsd", 5, 100), 0.1)
+        # Extending the run during the stable phase leaves the rate unchanged.
+        self.assertEqual(learning_rate_at(50, 1.0, "wsd", 5, 100), learning_rate_at(50, 1.0, "wsd", 5, 200))
+
 
 class TokenDatasetTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -93,7 +104,7 @@ class TokenDatasetTests(unittest.TestCase):
         self.dataset = self.root / "tokens"
         args = argparse.Namespace(
             parquet=None, text=[documents], out=self.dataset, vocab_size=300, max_chars=10**9,
-            min_chars=1, validation_fraction=0.25, tokenizer_sample_chars=10**9, workers=1,
+            min_chars=1, validation_docs=3, tokenizer_sample_chars=2000, workers=1,
         )
         with redirect_stdout(io.StringIO()):
             self.meta = build(args)
@@ -104,16 +115,23 @@ class TokenDatasetTests(unittest.TestCase):
         validation = np.fromfile(self.dataset / "validation.bin", dtype=np.uint16).tolist()
         self.assertEqual(validation.count(tokenizer.end_of_text_id), 3)
         text = tokenizer.decode(validation)
-        self.assertTrue(text.startswith("Document 9."))
-        self.assertNotIn("Document 8.", text)
+        self.assertTrue(text.startswith("Document 0."))
+        self.assertIn("Document 2.", text)
+        self.assertNotIn("Document 3.", text)
         self.assertEqual(len(validation), self.meta["tokens"]["validation"])
+        # Every training document is written once, including the tokenizer sample.
+        train = tokenizer.decode(np.fromfile(self.dataset / "train.bin", dtype=np.uint16).tolist())
+        for index in range(3, 12):
+            self.assertEqual(train.count(f"Document {index}."), 1)
+        self.assertNotIn("Document 0.", train)
 
     def test_train_resume_and_generate_from_token_dataset(self) -> None:
-        tiny = dict(block_size=8, n_embd=16, n_head=4, n_layer=1)
+        tiny = dict(block_size=8, n_embd=16, n_head=4, n_layer=1, tie_weights=True, fused_attention=True)
         args = argparse.Namespace(
             data=self.dataset, out=self.root / "run", preset=None, steps=4, batch_size=2,
             block_size=None, learning_rate=0.003, eval_every=2, eval_batches=1, seed=5,
             device="cpu", threads=1, resume=None, dropout=0.2, lr_schedule="cosine", warmup_steps=2,
+            decay_fraction=None, precision="bf16",
         )
         with patch.dict(PRESETS, {"starter": tiny}), redirect_stdout(io.StringIO()):
             train(args)
@@ -122,6 +140,11 @@ class TokenDatasetTests(unittest.TestCase):
         self.assertEqual(checkpoint["config"]["dropout"], 0.2)
         self.assertEqual(checkpoint["config"]["vocab_size"], self.meta["vocab_size"])
         self.assertEqual(checkpoint["training"]["lr_schedule"], "cosine")
+        self.assertEqual(checkpoint["training"]["precision"], "bf16")
+        self.assertTrue(checkpoint["config"]["tie_weights"])
+        restored = GPT(GPTConfig(**checkpoint["config"]))
+        restored.load_state_dict(checkpoint["model"])
+        self.assertIs(restored.lm_head.weight, restored.token_embedding.weight)
         metrics = [json.loads(line) for line in (self.root / "run" / "metrics.jsonl").read_text().splitlines()]
         self.assertLess(metrics[-1]["learning_rate"], 0.003)
 
