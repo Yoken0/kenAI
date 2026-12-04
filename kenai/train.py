@@ -1,4 +1,8 @@
-"""Train a small GPT from random weights, or continue one of your checkpoints."""
+"""Train a small GPT from random weights, or continue one of your checkpoints.
+
+--data accepts a text file (character tokens) or a folder made by
+`python -m kenai.dataset` (BPE tokens).
+"""
 
 import argparse
 from dataclasses import asdict
@@ -6,19 +10,65 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import signal
 import time
 
+import numpy as np
 import torch
 
 from .model import GPT, GPTConfig
 from .runtime import choose_device, configure_threads
-from .tokenizer import CharTokenizer
+from .tokenizer import CharTokenizer, load_tokenizer
 
 
 PRESETS = {
     "starter": dict(block_size=128, n_embd=128, n_head=4, n_layer=4),
     "studio": dict(block_size=256, n_embd=256, n_head=8, n_layer=6),
+    # For BPE token datasets: about 17M parameters with an 8K vocabulary.
+    "base": dict(block_size=256, n_embd=384, n_head=6, n_layer=6),
 }
+
+
+def load_corpus(data_path, saved_tokenizer, expected_digest=None):
+    """Return (tokenizer, splits, digest, unit) for a text file or token dataset folder.
+
+    A folder made by `python -m kenai.dataset` holds BPE token IDs with
+    separate held-out documents. A text file is tokenized by character and
+    split 90/10.
+    """
+    if data_path.is_dir():
+        meta = json.loads((data_path / "meta.json").read_text(encoding="utf-8"))
+        if meta.get("dtype") != "uint16":
+            raise ValueError("Token dataset must store uint16 IDs.")
+        tokenizer = load_tokenizer(saved_tokenizer or meta["tokenizer"])
+        splits = {}
+        for name in ("train", "validation"):
+            ids = np.fromfile(data_path / f"{name}.bin", dtype=np.uint16)
+            if len(ids) != meta["tokens"][name]:
+                raise ValueError(f"{name}.bin has {len(ids):,} tokens; meta.json expects {meta['tokens'][name]:,}.")
+            splits[name] = torch.from_numpy(ids.astype(np.int32))
+        digest = hashlib.sha256(json.dumps(meta["sha256"], sort_keys=True).encode("utf-8")).hexdigest()
+        if expected_digest and digest != expected_digest:
+            raise ValueError("Corpus changed since this checkpoint. Start a new run for new writing.")
+        return tokenizer, splits, digest, "tokens"
+    text = data_path.read_text(encoding="utf-8")
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if expected_digest and digest != expected_digest:
+        raise ValueError("Corpus changed since this checkpoint. Start a new run for new writing.")
+    tokenizer = load_tokenizer(saved_tokenizer) if saved_tokenizer else CharTokenizer.from_text(text)
+    tokens = torch.tensor(tokenizer.encode(text), dtype=torch.long)
+    boundary = int(0.9 * len(tokens))
+    return tokenizer, {"train": tokens[:boundary], "validation": tokens[boundary:]}, digest, "characters"
+
+
+def learning_rate_at(step, base, schedule, warmup_steps, total_steps, min_ratio=0.1):
+    """Linear warmup, then either a constant rate or a cosine decay to min_ratio * base."""
+    if step < warmup_steps:
+        return base * (step + 1) / warmup_steps
+    if schedule == "constant":
+        return base
+    progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
+    return base * (min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
 
 
 def get_batch(data, block_size, batch_size, device, generator):
@@ -26,7 +76,7 @@ def get_batch(data, block_size, batch_size, device, generator):
     starts = torch.randint(len(data) - block_size, (batch_size,), generator=generator)
     x = torch.stack([data[i:i + block_size] for i in starts])
     y = torch.stack([data[i + 1:i + block_size + 1] for i in starts])
-    return x.to(device), y.to(device)
+    return x.to(device).long(), y.to(device).long()
 
 
 @torch.no_grad()
@@ -76,29 +126,34 @@ def train(args):
         if args.preset or args.block_size is not None:
             raise ValueError("A resumed model keeps its architecture; omit --preset and --block-size.")
     data_path = args.data or Path(checkpoint["data_path"] if checkpoint else "data/shakespeare.txt")
-    text = data_path.read_text(encoding="utf-8")
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    if checkpoint and digest != checkpoint["data_sha256"]:
-        raise ValueError("Corpus changed since this checkpoint. Start a new run for new writing.")
-    tokenizer = CharTokenizer.from_dict(checkpoint["tokenizer"]) if checkpoint else CharTokenizer.from_text(text)
+    dropout = getattr(args, "dropout", None)
+    if checkpoint and dropout is not None:
+        raise ValueError("A resumed model keeps its dropout; omit --dropout.")
+    tokenizer, splits, digest, unit = load_corpus(
+        data_path, checkpoint["tokenizer"] if checkpoint else None, checkpoint["data_sha256"] if checkpoint else None
+    )
     if checkpoint:
         config = GPTConfig(**checkpoint["config"])
     else:
         settings = PRESETS[args.preset or "starter"].copy()
         if args.block_size is not None:
             settings["block_size"] = args.block_size
+        if dropout is not None:
+            settings["dropout"] = dropout
         config = GPTConfig(vocab_size=tokenizer.vocab_size, **settings)
-    tokens = torch.tensor(tokenizer.encode(text), dtype=torch.long)
-    boundary = int(0.9 * len(tokens))
-    splits = {"train": tokens[:boundary], "validation": tokens[boundary:]}
     if min(len(part) for part in splits.values()) <= config.block_size:
-        raise ValueError(f"Need more text for a 90/10 split with context {config.block_size}. Add text or lower --block-size.")
+        raise ValueError(f"Need more text for training and validation with context {config.block_size}. Add text or lower --block-size.")
     previous = checkpoint["training"] if checkpoint else {}
     seed = args.seed if args.seed is not None else previous.get("seed", 1337)
     batch_size = args.batch_size if args.batch_size is not None else previous.get("batch_size", 16)
     learning_rate = args.learning_rate if args.learning_rate is not None else previous.get("learning_rate", 3e-4)
+    schedule = getattr(args, "lr_schedule", None) or previous.get("lr_schedule", "constant")
+    warmup_steps = getattr(args, "warmup_steps", None)
+    warmup_steps = warmup_steps if warmup_steps is not None else previous.get("warmup_steps", 0)
     if batch_size < 1 or not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError("batch-size and learning-rate must be positive and finite")
+    if schedule not in ("constant", "cosine") or warmup_steps < 0:
+        raise ValueError("lr-schedule must be constant or cosine, and warmup-steps nonnegative")
     start_step = checkpoint["step"] if checkpoint else 0
     if args.steps <= start_step:
         raise ValueError(f"--steps is the total target; choose a value larger than the saved step {start_step}.")
@@ -125,10 +180,12 @@ def train(args):
     # run's best model may be different from the checkpoint being resumed.
     if checkpoint and not (out / "best.pt").exists():
         best = float("inf")
-    print(f"Device: {device} | Parameters: {model.num_parameters():,} | Characters: {len(tokens):,}", flush=True)
-    print(f"Training: {boundary:,} characters | Validation: {len(tokens) - boundary:,} | Context: {config.block_size}", flush=True)
+    print(f"Device: {device} | Parameters: {model.num_parameters():,} | Vocabulary: {tokenizer.vocab_size:,} | Dropout: {config.dropout}", flush=True)
+    print(f"Training: {len(splits['train']):,} {unit} | Validation: {len(splits['validation']):,} | Context: {config.block_size}", flush=True)
+    print(f"Learning rate: {learning_rate:g} ({schedule}, warmup {warmup_steps}) | Batch: {batch_size}", flush=True)
     print(f"Run: {out} | Step {start_step} → {args.steps}. Ctrl+C saves your progress.", flush=True)
-    training = {"seed": seed, "batch_size": batch_size, "learning_rate": learning_rate}
+    training = {"seed": seed, "batch_size": batch_size, "learning_rate": learning_rate,
+                "lr_schedule": schedule, "warmup_steps": warmup_steps}
     step = start_step
     started = time.monotonic()
 
@@ -149,6 +206,7 @@ def train(args):
         if improved:
             best = losses["validation"]
         row = {"step": step, "train_loss": losses["train"], "validation_loss": losses["validation"],
+               "learning_rate": optimizer.param_groups[0]["lr"],
                "elapsed_seconds": round(time.monotonic() - started, 2)}
         with (out / "metrics.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(row) + "\n")
@@ -156,13 +214,15 @@ def train(args):
         save_checkpoint(out / "latest.pt", saved)
         if improved:
             save_checkpoint(out / "best.pt", saved)
-        print(f"step {step:5d} | train {losses['train']:.4f} | validation {losses['validation']:.4f} | {row['elapsed_seconds']:.1f}s", flush=True)
+        print(f"step {step:6d} | train {losses['train']:.4f} | validation {losses['validation']:.4f} | {row['elapsed_seconds']:.1f}s", flush=True)
 
     try:
         if not checkpoint or not (out / "best.pt").exists():
             record_evaluation()
         model.train()
         while step < args.steps:
+            for group in optimizer.param_groups:
+                group["lr"] = learning_rate_at(step, learning_rate, schedule, warmup_steps, args.steps)
             x, y = get_batch(splits["train"], config.block_size, batch_size, device, generator)
             optimizer.zero_grad(set_to_none=True)
             _, loss = model(x, y)
@@ -190,6 +250,9 @@ def main():
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--block-size", type=int)
     parser.add_argument("--learning-rate", type=float)
+    parser.add_argument("--lr-schedule", choices=["constant", "cosine"], help="cosine decays to 10%% of the rate by --steps (default: constant)")
+    parser.add_argument("--warmup-steps", type=int, help="Steps to ramp the learning rate up from zero (default: 0)")
+    parser.add_argument("--dropout", type=float, help="New runs only (default: 0.1). Higher values slow memorization of small corpora")
     parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--eval-batches", type=int, default=10)
     parser.add_argument("--seed", type=int)
@@ -197,6 +260,9 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--resume", type=Path)
     args = parser.parse_args()
+    # Background jobs can start with Ctrl+C ignored; restore it so
+    # `kill -INT <pid>` still stops training and saves a checkpoint.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         train(args)
     except (ValueError, OSError, KeyError) as exc:

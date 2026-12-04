@@ -177,6 +177,47 @@ Explore the remaining settings with:
 .venv/bin/python -m kenai.generate --help
 ```
 
+## Train on a large corpus with BPE tokens
+
+Tiny Shakespeare is about 1 MB, so a model of a few million parameters learns what it can in minutes and then starts memorizing it: training loss keeps falling while validation loss rises. More text is the fix. This workflow uses [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (ODC-By 1.0), educational web pages filtered for quality, and a byte-level BPE tokenizer implemented in [bpe.py](kenai/bpe.py).
+
+**1. Download one FineWeb-Edu file** (about 2.1 GB, pinned to a dataset revision):
+
+```bash
+mkdir -p data/fineweb-edu
+curl -L -o data/fineweb-edu/000_00000.parquet \
+  "https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/resolve/87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/10BT/000_00000.parquet"
+```
+
+**2. Build token files.** This reads documents until the character limit, holds out the last 0.5% of documents for validation, trains an 8,192-token BPE vocabulary on 30M training characters, and encodes everything with all CPU cores:
+
+```bash
+.venv/bin/python -m kenai.dataset --parquet data/fineweb-edu/000_00000.parquet \
+  --out data/fineweb-edu-1700m --max-chars 1700000000 --vocab-size 8192
+```
+
+On an M2 Pro this takes about a minute and produces about 438M training tokens (about 3.9 characters per token). `--text` accepts your own `.txt`/`.md` files instead, one document per file.
+
+**3. Train.** The `base` preset has about 17M parameters with an 8K vocabulary. A cosine learning-rate schedule warms up, then decays to 10% of the rate by the final step:
+
+```bash
+.venv/bin/python -m kenai.train --data data/fineweb-edu-1700m --out runs/fineweb-base \
+  --preset base --batch-size 32 --learning-rate 6e-4 \
+  --lr-schedule cosine --warmup-steps 1000 --dropout 0.0 \
+  --steps 52000 --eval-every 1000 --eval-batches 20
+```
+
+Each step covers 32 × 256 tokens. On an M2 Pro (32 GB), a step takes about 0.37 seconds, so 52,000 steps take about 5.5 hours and see about 426M tokens, close to one pass over the data. With that much fresh text, the model has little chance to memorize, so dropout is set to 0. Use `--dropout` (default 0.1) to raise it for small corpora that are repeated many times. The cosine schedule is fitted to `--steps`: resuming with a larger target stretches the remaining decay.
+
+**4. Generate.** With no `--prompt`, a BPE model starts a new document. `--tokens` counts word pieces rather than characters:
+
+```bash
+.venv/bin/python -m kenai.generate --checkpoint runs/fineweb-base/best.pt \
+  --prompt "The history of science" --tokens 200
+```
+
+BPE validation loss is measured per token, not per character, so it cannot be compared directly with the character models above.
+
 ## Continue on another machine
 
 Clone the repository and recreate `.venv` using the setup commands. The public Shakespeare corpus and example checkpoints are included in Git, so the bundled model is ready to load after installing dependencies.
@@ -194,6 +235,8 @@ Checkpoints store model weights, optimizer state, vocabulary, and step count. Te
 | [train.py](kenai/train.py) | Batching, optimization, validation, and checkpoints. |
 | [generate.py](kenai/generate.py) | Loading a trained model and continuing a prompt. |
 | [prepare.py](kenai/prepare.py) | Combining your writing into a training corpus. |
+| [bpe.py](kenai/bpe.py) | Learning byte-pair merges and encoding text into word pieces. |
+| [dataset.py](kenai/dataset.py) | Holding out documents, training the tokenizer, and writing token files. |
 
 The tests check causal attention, gradient flow, learning a small pattern, tokenizer round trips, checkpoint loading, CPU resumption, and corpus integrity.
 

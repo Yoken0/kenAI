@@ -66,3 +66,12 @@ class CharTokenizer:
         if tokenizer.chars != chars:
             raise ValueError("A saved tokenizer's characters must be sorted and unique.")
         return tokenizer
+
+
+def load_tokenizer(data: Mapping[str, Any]):
+    """Rebuild a saved character or BPE tokenizer from a checkpoint or dataset."""
+    if isinstance(data, Mapping) and data.get("type") == "bpe":
+        from .bpe import BPETokenizer
+
+        return BPETokenizer.from_dict(data)
+    return CharTokenizer.from_dict(data)
