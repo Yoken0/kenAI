@@ -23,14 +23,31 @@ class GPTConfig:
     # Share one matrix between the input token embedding and the output layer.
     # Off by default so checkpoints saved without tying still load correctly.
     tie_weights: bool = False
+    # Architecture choices. The defaults are the original design, so saved
+    # checkpoints keep loading unchanged.
+    #   positions: "learned" adds a trained vector per position; "rope"
+    #              rotates queries and keys by position (rotary embeddings).
+    #   norm:      "layernorm", or "rmsnorm" (scale only, no mean subtraction).
+    #   mlp:       "gelu" (4x wide), or "swiglu" (gated, about the same size).
+    positions: str = "learned"
+    norm: str = "layernorm"
+    mlp: str = "gelu"
 
     def __post_init__(self) -> None:
+        if self.positions not in ("learned", "rope"):
+            raise ValueError("positions must be 'learned' or 'rope'.")
+        if self.norm not in ("layernorm", "rmsnorm"):
+            raise ValueError("norm must be 'layernorm' or 'rmsnorm'.")
+        if self.mlp not in ("gelu", "swiglu"):
+            raise ValueError("mlp must be 'gelu' or 'swiglu'.")
         for name in ("vocab_size", "block_size", "n_embd", "n_head", "n_layer"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer.")
         if self.n_embd % self.n_head:
             raise ValueError("n_embd must be divisible by n_head.")
+        if self.positions == "rope" and (self.n_embd // self.n_head) % 2:
+            raise ValueError("Rotary positions need an even head size (n_embd / n_head).")
         if (
             not isinstance(self.dropout, (int, float))
             or not math.isfinite(self.dropout)
@@ -52,13 +69,35 @@ class CausalSelfAttention(nn.Module):
         self.projection = nn.Linear(config.n_embd, config.n_embd)
         self.attention_dropout = nn.Dropout(config.dropout)
         self.output_dropout = nn.Dropout(config.dropout)
+        self.rope = config.positions == "rope"
+        if self.rope:
+            # Pair dimension i with i + head_size/2 and rotate each pair by an
+            # angle that grows with position, at a different speed per pair.
+            half = self.head_size // 2
+            frequencies = 1.0 / (10000 ** (torch.arange(half, dtype=torch.float32) / half))
+            angles = torch.outer(torch.arange(config.block_size, dtype=torch.float32), frequencies)
+            self.register_buffer("rope_cos", angles.cos(), persistent=False)
+            self.register_buffer("rope_sin", angles.sin(), persistent=False)
         self.register_buffer(
             "causal_mask",
             torch.tril(torch.ones(config.block_size, config.block_size, dtype=torch.bool)),
             persistent=False,
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def rotate(self, tensor: torch.Tensor, offset: int) -> torch.Tensor:
+        length = tensor.shape[2]
+        cos = self.rope_cos[offset:offset + length].to(tensor.dtype)
+        sin = self.rope_sin[offset:offset + length].to(tensor.dtype)
+        first, second = tensor.chunk(2, dim=-1)
+        return torch.cat((first * cos - second * sin, first * sin + second * cos), dim=-1)
+
+    def forward(self, x: torch.Tensor, past=None, return_kv: bool = False):
+        """Attend over earlier positions.
+
+        past holds the (key, value) tensors of tokens already processed, so
+        generation can feed only the newest token instead of the whole text.
+        With return_kv, the updated (key, value) pair is returned as well.
+        """
         batch_size, sequence_length, embedding_size = x.shape
         query, key, value = self.qkv(x).chunk(3, dim=-1)
 
@@ -70,41 +109,82 @@ class CausalSelfAttention(nn.Module):
             ).transpose(1, 2)
 
         query, key, value = map(split_heads, (query, key, value))
+        if self.rope:
+            offset = past[0].shape[2] if past is not None else 0
+            query = self.rotate(query, offset)
+            key = self.rotate(key, offset)  # cached keys are stored already rotated
+        if past is not None:
+            key = torch.cat((past[0], key), dim=2)
+            value = torch.cat((past[1], value), dim=2)
+        total_length = key.shape[2]
+        # New queries sit at the end of the sequence: row i may read keys up to
+        # position total_length - sequence_length + i.
+        mask = self.causal_mask[total_length - sequence_length:total_length, :total_length]
         if self.fused:
             # One kernel for scores, causal mask, softmax, dropout, and averaging.
-            output = F.scaled_dot_product_attention(
-                query, key, value, is_causal=True,
-                dropout_p=self.dropout if self.training else 0.0,
-            )
+            dropout_p = self.dropout if self.training else 0.0
+            if past is None:
+                output = F.scaled_dot_product_attention(query, key, value, is_causal=True, dropout_p=dropout_p)
+            else:
+                output = F.scaled_dot_product_attention(query, key, value, attn_mask=mask, dropout_p=dropout_p)
         else:
             scores = (query @ key.transpose(-2, -1)) / math.sqrt(self.head_size)
-            scores = scores.masked_fill(
-                ~self.causal_mask[:sequence_length, :sequence_length], float("-inf")
-            )
+            scores = scores.masked_fill(~mask, float("-inf"))
             weights = self.attention_dropout(F.softmax(scores, dim=-1))
             output = weights @ value
         output = output.transpose(1, 2).contiguous().view(
             batch_size, sequence_length, embedding_size
         )
-        return self.output_dropout(self.projection(output))
+        output = self.output_dropout(self.projection(output))
+        return (output, (key, value)) if return_kv else output
+
+
+def make_norm(config: GPTConfig) -> nn.Module:
+    return nn.RMSNorm(config.n_embd) if config.norm == "rmsnorm" else nn.LayerNorm(config.n_embd)
+
+
+class SwiGLU(nn.Module):
+    """Gated feed-forward layer: down(silu(gate(x)) * up(x)).
+
+    The hidden width is 8/3 of the embedding (rounded to a multiple of 64),
+    so its three matrices hold about as many weights as the 4x GELU layer's two.
+    """
+
+    def __init__(self, config: GPTConfig) -> None:
+        super().__init__()
+        hidden = 64 * max(1, round(8 * config.n_embd / 3 / 64))
+        self.gate = nn.Linear(config.n_embd, hidden, bias=False)
+        self.up = nn.Linear(config.n_embd, hidden, bias=False)
+        self.down = nn.Linear(hidden, config.n_embd, bias=False)
+        self.dropout = nn.Dropout(config.dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.dropout(self.down(F.silu(self.gate(x)) * self.up(x)))
 
 
 class TransformerBlock(nn.Module):
     def __init__(self, config: GPTConfig) -> None:
         super().__init__()
-        self.attention_norm = nn.LayerNorm(config.n_embd)
+        self.attention_norm = make_norm(config)
         self.attention = CausalSelfAttention(config)
-        self.feedforward_norm = nn.LayerNorm(config.n_embd)
-        self.feedforward = nn.Sequential(
-            nn.Linear(config.n_embd, 4 * config.n_embd),
-            nn.GELU(),
-            nn.Linear(4 * config.n_embd, config.n_embd),
-            nn.Dropout(config.dropout),
-        )
+        self.feedforward_norm = make_norm(config)
+        if config.mlp == "swiglu":
+            self.feedforward = SwiGLU(config)
+        else:
+            self.feedforward = nn.Sequential(
+                nn.Linear(config.n_embd, 4 * config.n_embd),
+                nn.GELU(),
+                nn.Linear(4 * config.n_embd, config.n_embd),
+                nn.Dropout(config.dropout),
+            )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attention(self.attention_norm(x))
-        return x + self.feedforward(self.feedforward_norm(x))
+    def forward(self, x: torch.Tensor, past=None, return_kv: bool = False):
+        attended = self.attention(self.attention_norm(x), past, return_kv)
+        if return_kv:
+            attended, kv = attended
+        x = x + attended
+        x = x + self.feedforward(self.feedforward_norm(x))
+        return (x, kv) if return_kv else x
 
 
 class GPT(nn.Module):
@@ -118,12 +198,13 @@ class GPT(nn.Module):
         super().__init__()
         self.config = config
         self.token_embedding = nn.Embedding(config.vocab_size, config.n_embd)
-        self.position_embedding = nn.Embedding(config.block_size, config.n_embd)
+        if config.positions == "learned":
+            self.position_embedding = nn.Embedding(config.block_size, config.n_embd)
         self.embedding_dropout = nn.Dropout(config.dropout)
         self.blocks = nn.Sequential(
             *(TransformerBlock(config) for _ in range(config.n_layer))
         )
-        self.final_norm = nn.LayerNorm(config.n_embd)
+        self.final_norm = make_norm(config)
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
         self.apply(self._initialize_weights)
         if config.tie_weights:
@@ -135,6 +216,33 @@ class GPT(nn.Module):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
         if isinstance(module, nn.Linear) and module.bias is not None:
             nn.init.zeros_(module.bias)
+
+    def embed(self, idx: torch.Tensor, offset: int) -> torch.Tensor:
+        """Token vectors, plus learned position vectors unless positions are rotary."""
+        x = self.token_embedding(idx)
+        if self.config.positions == "learned":
+            positions = torch.arange(offset, offset + idx.shape[1], device=idx.device)
+            x = x + self.position_embedding(positions)
+        return x
+
+    @torch.no_grad()
+    def forward_cached(self, idx: torch.Tensor, past=None):
+        """Next-token logits for the last position, plus per-layer (key, value) caches.
+
+        idx holds only tokens not yet in past. Positions continue from the
+        cached length, so the result matches running the full sequence.
+        """
+        offset = past[0][0].shape[2] if past is not None else 0
+        sequence_length = idx.shape[1]
+        if offset + sequence_length > self.config.block_size:
+            raise ValueError("Cached sequence would exceed block_size.")
+        x = self.embedding_dropout(self.embed(idx, offset))
+        caches = []
+        for index, block in enumerate(self.blocks):
+            x, kv = block(x, past[index] if past is not None else None, return_kv=True)
+            caches.append(kv)
+        logits = self.lm_head(self.final_norm(x[:, -1, :]))
+        return logits, caches
 
     def num_parameters(self) -> int:
         return sum(parameter.numel() for parameter in self.parameters())
@@ -151,8 +259,7 @@ class GPT(nn.Module):
             )
         if targets is not None and targets.shape != idx.shape:
             raise ValueError("Targets must have the same shape as the input.")
-        positions = torch.arange(sequence_length, device=idx.device)
-        x = self.token_embedding(idx) + self.position_embedding(positions)
+        x = self.embed(idx, 0)
         x = self.blocks(self.embedding_dropout(x))
         logits = self.lm_head(self.final_norm(x))
         loss = None
@@ -169,7 +276,9 @@ class GPT(nn.Module):
         max_new_tokens: int,
         temperature: float = 0.8,
         top_k: int | None = 40,
+        stop_ids=None,
     ) -> torch.Tensor:
+        """Sample new tokens. Stops early once every row has produced a token in stop_ids."""
         if idx.ndim != 2 or idx.shape[0] == 0 or idx.shape[1] == 0:
             raise ValueError("Generation needs a nonempty prompt with shape (batch, sequence).")
         if (
@@ -189,14 +298,22 @@ class GPT(nn.Module):
         ):
             raise ValueError("top_k must be a positive integer or None.")
 
+        stop = set(stop_ids or ())
+        stopped = torch.zeros(idx.shape[0], dtype=torch.bool, device=idx.device)
         was_training = self.training
         self.eval()
+        past = None
         try:
             for _ in range(max_new_tokens):
-                # Keep the entire output but show only the most recent context
-                # to the model when the text exceeds its learned window.
-                logits, _ = self(idx[:, -self.config.block_size :])
-                logits = logits[:, -1, :] / temperature
+                if past is not None and past[0][0].shape[2] < self.config.block_size:
+                    # Reuse earlier keys and values; only the newest token is new.
+                    logits, past = self.forward_cached(idx[:, -1:], past)
+                else:
+                    # Keep the entire output but show only the most recent context
+                    # to the model when the text exceeds its learned window.
+                    # Learned positions cannot slide, so a full window is recomputed.
+                    logits, past = self.forward_cached(idx[:, -self.config.block_size:], None)
+                logits = logits / temperature
                 if top_k is not None:
                     threshold = torch.topk(
                         logits, min(top_k, self.config.vocab_size), dim=-1
@@ -205,6 +322,10 @@ class GPT(nn.Module):
                 probabilities = F.softmax(logits, dim=-1)
                 next_token = torch.multinomial(probabilities, num_samples=1)
                 idx = torch.cat((idx, next_token), dim=1)
+                if stop:
+                    stopped |= torch.tensor([token in stop for token in next_token[:, 0].tolist()], device=idx.device)
+                    if bool(stopped.all()):
+                        break
         finally:
             self.train(was_training)
         return idx

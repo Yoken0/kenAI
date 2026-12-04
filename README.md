@@ -243,6 +243,28 @@ For your own experiments, also copy the relevant corpus and run folder. Other da
 
 Checkpoints store model weights, optimizer state, vocabulary, and step count. Tensors are saved on CPU so they can be loaded onto another supported device. A copied GPU checkpoint has been verified to resume on CPU in a different folder. Exact numerical reproduction across devices is not guaranteed; accelerator random-number state is not currently saved.
 
+### Windows with an NVIDIA GPU
+
+The code has no macOS-only parts: paths are relative, files are read as UTF-8, and `--device auto` picks CUDA first. In PowerShell, from the project folder:
+
+```powershell
+py -3.12 -m venv .venv
+# CUDA build of PyTorch: copy the current pip command for your CUDA version
+# from https://pytorch.org/get-started/locally/ , for example:
+.venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+.venv\Scripts\python -m unittest discover -s tests
+```
+
+Copy the dataset folder and the run folder into the same relative places (`data\fineweb-edu-2files\` and `runs\fineweb-medium\`). The dataset is checked by its SHA-256 fingerprint on resume, so it must be the identical copy, not a rebuild. Then resume with the same `--steps` total so the learning-rate schedule is unchanged:
+
+```powershell
+.venv\Scripts\python -u -m kenai.train --resume runs/fineweb-medium/latest.pt --steps 50934 --eval-every 1000 --eval-batches 20
+```
+
+On RTX 30-series or newer cards, add `--precision bf16`; it is usually much faster on CUDA (unlike on Apple GPUs) and can be changed between resumes. Press Ctrl+C to stop; progress is saved. To keep the PC awake while training, run `powercfg /change standby-timeout-ac 0` (restore later with your previous value, for example `30`).
+
 ## Explore the implementation
 
 | File | What to study |

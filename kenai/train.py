@@ -30,6 +30,11 @@ PRESETS = {
     # About 36M parameters with an 8K vocabulary; input and output embeddings
     # share weights. Roughly 10,600 tokens/s on an M2 Pro at batch size 32.
     "medium": dict(block_size=256, n_embd=512, n_head=8, n_layer=10, tie_weights=True),
+    # The same size with rotary positions, RMSNorm, and a SwiGLU feed-forward
+    # layer, as used in most current open models. Compare against "medium"
+    # at equal tokens before adopting it.
+    "medium-modern": dict(block_size=256, n_embd=512, n_head=8, n_layer=10, tie_weights=True,
+                          positions="rope", norm="rmsnorm", mlp="swiglu"),
 }
 
 

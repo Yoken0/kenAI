@@ -1,0 +1,4 @@
+# Keep LF line endings on every platform so text corpora hash the same on Windows.
+* text=auto eol=lf
+*.bin binary
+*.pt binary

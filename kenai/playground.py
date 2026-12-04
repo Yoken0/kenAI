@@ -12,64 +12,10 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-import threading
-import time
-
-import torch
-
-from .model import GPT, GPTConfig
+from .inference import ModelCache
 from .runtime import choose_device, configure_threads
-from .tokenizer import load_tokenizer
 
 MAX_TOKENS = 500
-
-
-class ModelCache:
-    """Load each checkpoint once, and again whenever its file is replaced."""
-
-    def __init__(self, paths, device):
-        self.paths = {str(path): path for path in paths}
-        self.device = device
-        self.loaded = {}
-        self.lock = threading.Lock()
-
-    def get(self, key):
-        path = self.paths[key]
-        modified = path.stat().st_mtime
-        cached = self.loaded.get(key)
-        if cached and cached["modified"] == modified:
-            return cached
-        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        model = GPT(GPTConfig(**checkpoint["config"]))
-        model.load_state_dict(checkpoint["model"])
-        model.to(self.device).eval()
-        entry = {
-            "model": model, "tokenizer": load_tokenizer(checkpoint["tokenizer"]), "modified": modified,
-            "step": checkpoint["step"], "validation_loss": checkpoint.get("best_validation_loss"),
-            "parameters": model.num_parameters(),
-        }
-        self.loaded[key] = entry
-        return entry
-
-    def generate(self, key, prompt, tokens, temperature, top_k, seed):
-        with self.lock:  # one generation at a time keeps CPU use predictable
-            entry = self.get(key)
-            tokenizer, model = entry["tokenizer"], entry["model"]
-            bpe = hasattr(tokenizer, "end_of_text_id")
-            if bpe:
-                prompt_ids = tokenizer.encode(prompt) if prompt else [tokenizer.end_of_text_id]
-            else:
-                prompt_ids = tokenizer.encode(prompt or "\n")
-            if seed is not None:
-                torch.manual_seed(seed)
-            started = time.monotonic()
-            idx = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)
-            output = model.generate(idx, tokens, temperature, top_k)[0].tolist()
-            text = tokenizer.decode(output[len(prompt_ids):])
-            return {
-                "continuation": text, "step": entry["step"], "validation_loss": entry["validation_loss"],
-                "parameters": entry["parameters"], "seconds": round(time.monotonic() - started, 2),
-            }
 
 
 PAGE = """<!DOCTYPE html>

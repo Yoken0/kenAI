@@ -39,7 +39,8 @@ def _merge(tokens: list[int], pair: tuple[int, int], new_id: int) -> list[int]:
 class BPETokenizer:
     """Byte-level BPE with one special token that separates documents."""
 
-    def __init__(self, merges: Iterable[Iterable[int]], pattern: str = PATTERN) -> None:
+    def __init__(self, merges: Iterable[Iterable[int]], pattern: str = PATTERN,
+                 special_tokens: Iterable[str] = ()) -> None:
         self.merges: list[tuple[int, int]] = []
         self.pattern = pattern
         self._regex = re.compile(pattern)
@@ -59,11 +60,34 @@ class BPETokenizer:
             self.merges.append(pair)
             self._token_bytes.append(self._token_bytes[pair[0]] + self._token_bytes[pair[1]])
         self.end_of_text_id = len(self._token_bytes)
+        # Extra markers such as chat roles get IDs after end-of-text. Like
+        # end-of-text, ordinary text never encodes to them.
+        self.special_tokens = list(special_tokens)
+        if len(set(self.special_tokens)) != len(self.special_tokens) or END_OF_TEXT in self.special_tokens:
+            raise ValueError("Special tokens must be unique and must not repeat the end-of-text marker.")
+        if not all(isinstance(token, str) and token for token in self.special_tokens):
+            raise ValueError("Special tokens must be nonempty text.")
+        self._special_ids = {token: self.end_of_text_id + 1 + i for i, token in enumerate(self.special_tokens)}
+        self._special_text = {i: token for token, i in self._special_ids.items()}
+        self._special_text[self.end_of_text_id] = END_OF_TEXT
         self._cache: dict[str, tuple[int, ...]] = {}
 
     @property
     def vocab_size(self) -> int:
-        return len(self._token_bytes) + 1  # bytes + merged tokens + end-of-text
+        # bytes + merged tokens + end-of-text + other special tokens
+        return len(self._token_bytes) + 1 + len(self.special_tokens)
+
+    def special_id(self, token: str) -> int:
+        if token == END_OF_TEXT:
+            return self.end_of_text_id
+        if token not in self._special_ids:
+            raise KeyError(f"Tokenizer has no special token {token!r}.")
+        return self._special_ids[token]
+
+    def with_special_tokens(self, tokens: Iterable[str]) -> "BPETokenizer":
+        """A copy with extra special tokens appended; existing IDs keep their meaning."""
+        added = [token for token in tokens if token not in self._special_ids]
+        return BPETokenizer(self.merges, self.pattern, self.special_tokens + added)
 
     @classmethod
     def train(cls, texts: Iterable[str], vocab_size: int, pattern: str = PATTERN,
@@ -153,15 +177,18 @@ class BPETokenizer:
         for token_id in ids:
             if not isinstance(token_id, int) or isinstance(token_id, bool) or not 0 <= token_id < self.vocab_size:
                 raise ValueError(f"Invalid BPE token ID: {token_id!r}.")
-            if token_id == self.end_of_text_id:
-                pieces.append(END_OF_TEXT.encode("utf-8"))
+            if token_id in self._special_text:
+                pieces.append(self._special_text[token_id].encode("utf-8"))
             else:
                 pieces.append(self._token_bytes[token_id])
         # Generation can stop mid-character; show a replacement mark, not an error.
         return b"".join(pieces).decode("utf-8", errors="replace")
 
     def to_dict(self) -> dict[str, Any]:
-        return {"type": "bpe", "merges": [list(pair) for pair in self.merges], "pattern": self.pattern}
+        data = {"type": "bpe", "merges": [list(pair) for pair in self.merges], "pattern": self.pattern}
+        if self.special_tokens:
+            data["special_tokens"] = list(self.special_tokens)
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "BPETokenizer":
@@ -170,4 +197,7 @@ class BPETokenizer:
         pattern = data.get("pattern", PATTERN)
         if not isinstance(pattern, str):
             raise ValueError("A saved BPE tokenizer's pattern must be text.")
-        return cls(data["merges"], pattern)
+        special_tokens = data.get("special_tokens", [])
+        if not isinstance(special_tokens, list):
+            raise ValueError("A saved BPE tokenizer's special_tokens must be a list.")
+        return cls(data["merges"], pattern, special_tokens)
