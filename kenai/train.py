@@ -12,6 +12,7 @@ import json
 import math
 from pathlib import Path
 import signal
+import sys
 import time
 
 import numpy as np
@@ -178,6 +179,13 @@ def train(args):
         if dropout is not None:
             settings["dropout"] = dropout
         config = GPTConfig(vocab_size=tokenizer.vocab_size, **settings)
+    attention = getattr(args, "attention", None)
+    if attention:
+        # Same math and weights either way, so this may change between resumes.
+        config.fused_attention = attention == "fused"
+    if device == "cuda":
+        # Let any matmul left in fp32 use TF32 tensor cores (Ampere and newer).
+        torch.backends.cuda.matmul.allow_tf32 = True
     if min(len(part) for part in splits.values()) <= config.block_size:
         raise ValueError(f"Need more text for training and validation with context {config.block_size}. Add text or lower --block-size.")
     previous = checkpoint["training"] if checkpoint else {}
@@ -304,6 +312,9 @@ def main():
     parser.add_argument("--decay-fraction", type=float, help="wsd only: share of steps spent decaying (default: 0.2)")
     parser.add_argument("--precision", choices=["fp32", "bf16"],
                         help="bf16 runs matrix math in 16-bit on supported GPUs (default: fp32)")
+    parser.add_argument("--attention", choices=["explicit", "fused"],
+                        help="fused uses PyTorch's attention kernel; same math, may change between resumes "
+                             "(default: the run's saved setting, explicit for new runs)")
     parser.add_argument("--warmup-steps", type=int, help="Steps to ramp the learning rate up from zero (default: 0)")
     parser.add_argument("--dropout", type=float, help="New runs only (default: 0.1). Higher values slow memorization of small corpora")
     parser.add_argument("--eval-every", type=int, default=100)
@@ -313,6 +324,11 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--resume", type=Path)
     args = parser.parse_args()
+    # Windows consoles and pipes default to a legacy code page that cannot
+    # print characters such as the arrow in the run summary.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     # Background jobs can start with Ctrl+C ignored; restore it so
     # `kill -INT <pid>` still stops training and saves a checkpoint.
     signal.signal(signal.SIGINT, signal.default_int_handler)

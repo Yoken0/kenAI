@@ -13,7 +13,7 @@ A decoder-only GPT trained from scratch in PyTorch (`kenai/`). Read `README.md` 
   CUDA may differ, so benchmark there before choosing.
 - Run the tests with `python -m unittest discover -s tests` (28 tests, about 2 s on CPU).
 
-## Training state (paused 2026-12-04 to move to a Windows PC)
+## Training state (resumed 2026-12-04 on the Windows PC)
 
 - Run `runs/fineweb-medium`: preset `medium` (35.9M parameters), dataset
   `data/fineweb-edu-2files` (1.78B training tokens, BPE vocabulary 8,192), wsd schedule,
@@ -25,13 +25,19 @@ A decoder-only GPT trained from scratch in PyTorch (`kenai/`). Read `README.md` 
 - Data and checkpoints are not in Git (too large). They were copied from the Mac's
   `~/kenAI-windows-transfer` folder into the same relative paths; `SHA256SUMS.txt` there
   verifies the copy.
+- Windows PC: RTX 3060 12 GB, Python 3.12 venv in `.venv`, PyTorch 2.11 + CUDA 12.8. Data and
+  checkpoints were downloaded from the Mac on 2026-12-04; the four files in
+  `D:\kenAI-transfer-SHA256SUMS.txt` matched.
+- Speed on the 3060 (`python -m kenai.bench runs/fineweb-medium/latest.pt`, batch 32, context 256):
+  fp32 374 ms/step, fp32 + fused attention 337, TF32 286 / 244, bf16 184, bf16 + fused 132
+  (2.8x fp32, about 4.6x the Mac's 610 ms). Use bf16 + fused attention here.
 - Resume (Windows, see README "Windows with an NVIDIA GPU"):
-  `.venv\Scripts\python -u -m kenai.train --resume runs/fineweb-medium/latest.pt --steps 50934 --eval-every 1000 --eval-batches 20`
-  Try `--precision bf16` on RTX 30-series or newer, after a short speed check against fp32.
+  `.venv\Scripts\python -u -m kenai.train --resume runs/fineweb-medium/latest.pt --steps 50934 --eval-every 1000 --eval-batches 20 --precision bf16 --attention fused`
+  Output is appended to `runs/fineweb-medium.log`.
 
 ## Next steps
 
-1. Resume the run above on the Windows GPU; record seconds per step for fp32 and bf16.
+1. Let the resumed run finish (step 50,934) and record its final validation loss.
 2. A/B test the `medium-modern` preset (RoPE, RMSNorm, SwiGLU) against `medium`, both from
    scratch with equal training time, compared by validation loss. On the Mac it trained 28%
    slower per step; CUDA may differ.
