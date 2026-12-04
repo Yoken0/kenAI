@@ -254,6 +254,7 @@ Checkpoints store model weights, optimizer state, vocabulary, and step count. Te
 | [prepare.py](kenai/prepare.py) | Combining your writing into a training corpus. |
 | [bpe.py](kenai/bpe.py) | Learning byte-pair merges and encoding text into word pieces. |
 | [dataset.py](kenai/dataset.py) | Holding out documents, training the tokenizer, and writing token files. |
+| [playground.py](kenai/playground.py) | A local web page for trying prompts on one or more checkpoints: `python -m kenai.playground runs/fineweb-medium/best.pt`. |
 
 The tests check causal attention, gradient flow, learning a small pattern, tokenizer round trips, checkpoint loading, CPU resumption, and corpus integrity.
 
