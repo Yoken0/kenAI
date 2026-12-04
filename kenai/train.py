@@ -216,6 +216,12 @@ def train(args):
         if any((out / name).exists() for name in ["latest.pt", "best.pt", "metrics.jsonl"]):
             raise ValueError("The new output folder already contains a run. Choose an empty folder.")
     out.mkdir(parents=True, exist_ok=True)
+    # Creating this file asks a running job to save and stop, like Ctrl+C.
+    # Other programs (for example kenai.gpu_guard) can do that on any system.
+    stop_file = out / "STOP"
+    if stop_file.exists():
+        print(f"Removing old stop request {stop_file}", flush=True)
+        stop_file.unlink()
     torch.manual_seed(seed)
     generator = torch.Generator().manual_seed(seed)
     model = GPT(config).to(device)
@@ -236,7 +242,7 @@ def train(args):
     print(f"Training: {len(splits['train']):,} {unit} | Validation: {len(splits['validation']):,} | Context: {config.block_size}", flush=True)
     decay_note = f", final {decay_fraction:.0%} decays" if schedule == "wsd" else ""
     print(f"Learning rate: {learning_rate:g} ({schedule}, warmup {warmup_steps}{decay_note}) | Batch: {batch_size} | Precision: {precision}", flush=True)
-    print(f"Run: {out} | Step {start_step} → {args.steps}. Ctrl+C saves your progress.", flush=True)
+    print(f"Run: {out} | Step {start_step} → {args.steps}. Ctrl+C or a {stop_file.name} file saves your progress.", flush=True)
     training = {"seed": seed, "batch_size": batch_size, "learning_rate": learning_rate,
                 "lr_schedule": schedule, "warmup_steps": warmup_steps,
                 "decay_fraction": decay_fraction, "precision": precision}
@@ -290,6 +296,10 @@ def train(args):
             step += 1
             if step % args.eval_every == 0 or step == args.steps:
                 record_evaluation()
+            if step < args.steps and stop_file.exists():
+                save_checkpoint(out / "latest.pt", payload())
+                print(f"\nStop requested by {stop_file}; stopped at step {step}; saved {out / 'latest.pt'}", flush=True)
+                return
     except KeyboardInterrupt:
         save_checkpoint(out / "latest.pt", payload())
         print(f"\nStopped at step {step}; saved {out / 'latest.pt'}", flush=True)

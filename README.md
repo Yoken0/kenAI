@@ -263,7 +263,7 @@ Copy the dataset folder and the run folder into the same relative places (`data\
 .venv\Scripts\python -u -m kenai.train --resume runs/fineweb-medium/latest.pt --steps 50934 --eval-every 1000 --eval-batches 20
 ```
 
-On RTX 30-series or newer cards, add `--precision bf16 --attention fused`; both can be changed between resumes. On an RTX 3060 the `medium` run took 132 ms per step with both, against 374 ms in plain fp32; `python -m kenai.bench runs/fineweb-medium/latest.pt` measures every combination on your card. Press Ctrl+C to stop; progress is saved. To keep the PC awake while training, run `powercfg /change standby-timeout-ac 0` (restore later with your previous value, for example `30`).
+On RTX 30-series or newer cards, add `--precision bf16 --attention fused`; both can be changed between resumes. On an RTX 3060 the `medium` run took 132 ms per step with both, against 374 ms in plain fp32; `python -m kenai.bench runs/fineweb-medium/latest.pt` measures every combination on your card. Press Ctrl+C to stop, or create a file named `STOP` in the run folder; either way progress is saved. To stop automatically if the card overheats, run `.venv\Scripts\python -m kenai.gpu_guard runs/fineweb-medium --limit 92` in a second window; it creates that `STOP` file when the temperature goes above the limit. To keep the PC awake while training, run `powercfg /change standby-timeout-ac 0` (restore later with your previous value, for example `30`).
 
 ## Explore the implementation
 

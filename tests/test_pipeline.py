@@ -151,6 +151,24 @@ class PipelineTests(unittest.TestCase):
             self.run_training(self.arguments())
         self.assertEqual(checkpoint_path.read_bytes(), before)
 
+    def test_stop_file_saves_and_stops(self) -> None:
+        (self.root / "corpus.txt").write_text("Stop when asked, and keep the work. " * 30, encoding="utf-8")
+        out = self.root / "run"
+        from kenai import train as train_module
+        real_save = train_module.save_checkpoint
+
+        def save_then_request_stop(path, payload):
+            real_save(path, payload)
+            (out / "STOP").write_text("test", encoding="utf-8")
+
+        with patch.object(train_module, "save_checkpoint", side_effect=save_then_request_stop):
+            self.run_training(self.arguments(steps=5, eval_every=10))
+        self.assertEqual(torch.load(out / "latest.pt", weights_only=True)["step"], 1)
+        # A new start clears the old request instead of stopping at once.
+        self.run_training(self.resume_arguments(out / "latest.pt", steps=3))
+        self.assertFalse((out / "STOP").exists())
+        self.assertEqual(torch.load(out / "latest.pt", weights_only=True)["step"], 3)
+
     def test_batch_targets_shift_without_crossing_the_split(self) -> None:
         tokens = torch.arange(200, dtype=torch.long)
         boundary = 180
