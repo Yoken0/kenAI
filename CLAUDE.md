@@ -7,6 +7,10 @@ A decoder-only GPT trained from scratch in PyTorch (`kenai/`). Read `README.md` 
 > RTX 3060). It records how training was moved from the Mac and run there: setup, speed
 > settings, the GPU temperature guard, and the state of the runs. It does not change the
 > project's plan; `ROADMAP.md` stays the source of truth for that.
+>
+> The Windows port code was written with Claude (Claude Code): `kenai/bench.py`,
+> `kenai/gpu_guard.py`, the `--attention` flag, STOP-file handling and UTF-8 output in
+> `kenai/train.py`, and their tests and documentation.
 
 ## Working agreements
 
