@@ -245,6 +245,8 @@ Checkpoints store model weights, optimizer state, vocabulary, and step count. Te
 
 ### Windows with an NVIDIA GPU
 
+> The Windows port was written with Claude (Claude Code): `kenai/bench.py`, `kenai/gpu_guard.py`, the `--attention` flag, STOP-file handling and UTF-8 output in `kenai/train.py`, and their tests and documentation.
+
 The code has no macOS-only parts: paths are relative, files are read as UTF-8, and `--device auto` picks CUDA first. In PowerShell, from the project folder:
 
 ```powershell
