@@ -3,6 +3,11 @@
 A decoder-only GPT trained from scratch in PyTorch (`kenai/`). Read `README.md` for usage and
 `ROADMAP.md` for the staged plan and progress record.
 
+> **Note: this CLAUDE.md is only a port for running kenAI on Windows** (the PC with the
+> RTX 3060). It records how training was moved from the Mac and run there: setup, speed
+> settings, the GPU temperature guard, and the state of the runs. It does not change the
+> project's plan; `ROADMAP.md` stays the source of truth for that.
+
 ## Working agreements
 
 - Commit and push straight to `main`; no pull requests (single maintainer).
