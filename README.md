@@ -6,23 +6,30 @@ Inspired by Green Code’s [**I Built an LLM from Scratch**](https://www.youtube
 
 **Long-term objective:** train a model from scratch toward the original GPT-3’s level of capability. The [capability roadmap](ROADMAP.md) defines evaluation targets, development stages, data requirements, and compute estimates. The current implementation is the first prototype on that path.
 
-The first milestone is a small GPT-style model that can train locally. Its weights start randomly, its character vocabulary comes from the dataset, and its predictions improve through training. PyTorch provides tensor operations and automatic differentiation; the tokenizer, attention mechanism, Transformer blocks, training loop, and generation pipeline are implemented in this repository.
+Every model here starts from random weights and is trained with this repository's own code. PyTorch provides tensors and automatic differentiation; the tokenizers, attention, Transformer blocks, training loop, and generation are implemented here.
+
+## Where it stands
+
+| Model | Parameters | Data | Validation loss | Trained on |
+| --- | ---: | --- | ---: | --- |
+| `runs/shakespeare` (included in Git) | 0.8M | Tiny Shakespeare, characters | 1.99 per character | Apple M-series Mac |
+| `fineweb-base` | 17M | FineWeb-Edu, 8,192-token BPE | 3.395 per token | M2 Pro Mac |
+| `fineweb-medium` | 36M | FineWeb-Edu, 8,192-token BPE | **3.170** per token | M2 Pro Mac, then an RTX 3060 PC |
+
+`fineweb-medium` writes fluent, on-topic web prose but often gets facts wrong, which is expected at this size. It is a base model: it continues text and has not yet been taught to answer questions. Next steps, from chat tuning to larger models, are in the [roadmap](ROADMAP.md). The FineWeb models and their data are too large for Git; see [Train on a large corpus with BPE tokens](#train-on-a-large-corpus-with-bpe-tokens) to build your own.
 
 ## What we’re building
 
-kenAI is a **decoder-only Transformer** that learns to continue text, one character at a time. It is a small starting point for understanding LLMs: the current implementation is an educational text generator, and useful conversation or personal writing style would require further data and training.
+kenAI is a **decoder-only Transformer** that learns to predict the next token of text. The project includes:
 
-The project includes:
+- Two tokenizers: characters taken from the corpus, and a byte-level BPE tokenizer for large corpora.
+- Learned or rotary position embeddings; LayerNorm or RMSNorm; GELU or SwiGLU feed-forward layers.
+- Multi-head causal self-attention (an explicit version to learn from, and PyTorch's fused kernel for speed).
+- Training with held-out validation, learning-rate schedules, bf16 mixed precision, and resumable checkpoints.
+- Text generation with temperature and top-k sampling, a local web playground, and an OpenAI-style HTTP server.
+- CPU, Apple Silicon MPS, and NVIDIA CUDA support, on macOS, Linux, and Windows.
 
-- A character tokenizer built from the input text.
-- Learned character and position embeddings.
-- Multi-head causal self-attention, feed-forward layers, and residual connections.
-- Training with next-character prediction and held-out validation.
-- Checkpoints for saving, loading, and continuing training.
-- Text generation with temperature and top-k sampling.
-- CPU, Apple Silicon MPS, and NVIDIA CUDA device selection.
-
-No pretrained weights are loaded when starting a new training run. The included demo checkpoint was trained with this project’s own code.
+The sections below start with the small character model, which trains in minutes, then scale up to the BPE models.
 
 ## How it learns
 
@@ -224,7 +231,14 @@ Each step covers 32 × 256 tokens and takes about 0.78 seconds, so 88,000 steps 
 
 With `wsd`, `--steps` can be changed on resume during the flat phase without disturbing what was already trained. Resuming with a smaller target starts the decay sooner. A `cosine` schedule (`--lr-schedule cosine`) is fitted to `--steps` instead: resuming with a larger target pushes the learning rate back up, and validation loss rises for a while before falling again.
 
-**Speed options, measured on Apple MPS.** `--precision bf16` runs matrix math in 16-bit, and the `fused_attention` model setting uses PyTorch's fused attention kernel. Both are usually faster on NVIDIA GPUs, but on an M2 Pro they were slower: bf16 by 33-40% and fused attention by 3-9%. Both are off by default; benchmark before enabling them on other hardware.
+**Speed options.** `--precision bf16` runs matrix math in 16-bit, and `--attention fused` uses PyTorch's fused attention kernel; both can be changed when resuming. Whether they help depends on the hardware, so both are off by default. Measured on the `medium` preset, batch 32, context 256:
+
+| Hardware | Default (fp32) | bf16 + fused attention |
+| --- | ---: | ---: |
+| M2 Pro Mac (MPS) | ~0.6–0.8 s/step | slower: bf16 by 33–40%, fused by 3–9% |
+| RTX 3060 12 GB (CUDA) | 0.374 s/step | **0.132 s/step** (about 62,000 tokens/s) |
+
+Measure your own hardware with `python -m kenai.bench runs/<run>/latest.pt`, which times every combination on a saved run, or `python -m kenai.bench --preset medium --data data/fineweb-edu-2files` for a new model.
 
 **5. Generate.** With no `--prompt`, a BPE model starts a new document. `--tokens` counts word pieces rather than characters:
 
@@ -234,6 +248,13 @@ With `wsd`, `--steps` can be changed on resume during the flat phase without dis
 ```
 
 BPE validation loss is measured per token, not per character, so it cannot be compared directly with the character models above.
+
+**6. Try it in the browser, or serve it.** The playground is a local web page for trying prompts and comparing checkpoints side by side; open http://127.0.0.1:8765 after starting it. The server offers OpenAI-style `/v1/completions` and `/v1/chat/completions` endpoints on http://127.0.0.1:8766 for other programs. Both listen only on this computer:
+
+```bash
+.venv/bin/python -m kenai.playground runs/fineweb-medium/best.pt runs/fineweb-base/best.pt
+.venv/bin/python -m kenai.serve runs/fineweb-medium/best.pt
+```
 
 ## Continue on another machine
 
@@ -247,10 +268,10 @@ Checkpoints store model weights, optimizer state, vocabulary, and step count. Te
 
 > The Windows port was written with Claude (Claude Code): `kenai/bench.py`, `kenai/gpu_guard.py`, the `--attention` flag, STOP-file handling and UTF-8 output in `kenai/train.py`, and their tests and documentation.
 
-The code has no macOS-only parts: paths are relative, files are read as UTF-8, and `--device auto` picks CUDA first. In PowerShell, from the project folder:
+The code has no macOS-only parts: paths are relative, files are read as UTF-8, and `--device auto` picks CUDA first. Install Python 3.12 if needed (for example `winget install -e --id Python.Python.3.12`), then in PowerShell, from the project folder:
 
 ```powershell
-py -3.12 -m venv .venv
+py -3.12 -m venv .venv   # or: & "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe" -m venv .venv
 # CUDA build of PyTorch: copy the current pip command for your CUDA version
 # from https://pytorch.org/get-started/locally/ , for example:
 .venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
@@ -259,13 +280,21 @@ py -3.12 -m venv .venv
 .venv\Scripts\python -m unittest discover -s tests
 ```
 
-Copy the dataset folder and the run folder into the same relative places (`data\fineweb-edu-2files\` and `runs\fineweb-medium\`). The dataset is checked by its SHA-256 fingerprint on resume, so it must be the identical copy, not a rebuild. Then resume with the same `--steps` total so the learning-rate schedule is unchanged:
+To continue a run from another machine, copy its dataset folder and run folder into the same relative places (for example `data\fineweb-edu-2files\` and `runs\fineweb-medium\`) and check the copies against SHA-256 sums made on the source machine (`Get-FileHash -Algorithm SHA256`). The dataset is checked by its fingerprint on resume, so it must be the identical copy, not a rebuild. Resume with the run's `--steps` total so the learning-rate schedule is unchanged. On RTX 30-series or newer cards, add `--precision bf16 --attention fused`, which made the `medium` run 2.8 times faster on an RTX 3060:
 
 ```powershell
-.venv\Scripts\python -u -m kenai.train --resume runs/fineweb-medium/latest.pt --steps 50934 --eval-every 1000 --eval-batches 20
+.venv\Scripts\python -u -m kenai.train --resume runs/fineweb-medium/latest.pt --steps 50934 --eval-every 1000 --eval-batches 20 --precision bf16 --attention fused
 ```
 
-On RTX 30-series or newer cards, add `--precision bf16 --attention fused`; both can be changed between resumes. On an RTX 3060 the `medium` run took 132 ms per step with both, against 374 ms in plain fp32; `python -m kenai.bench runs/fineweb-medium/latest.pt` measures every combination on your card. Press Ctrl+C to stop, or create a file named `STOP` in the run folder; either way progress is saved. To stop automatically if the card overheats, run `.venv\Scripts\python -m kenai.gpu_guard runs/fineweb-medium --limit 92` in a second window; it creates that `STOP` file when the temperature goes above the limit. To keep the PC awake while training, run `powercfg /change standby-timeout-ac 0` (restore later with your previous value, for example `30`).
+Press Ctrl+C to stop, or create a file named `STOP` in the run folder; either way the trainer saves `latest.pt` before it exits.
+
+**Overheating guard.** In a second window, `kenai.gpu_guard` reads the GPU temperature with `nvidia-smi` every 5 seconds and creates that `STOP` file if it goes above the limit. With `--pid`, it also ends the training process if it has not stopped within 2 minutes, and exits by itself when training ends:
+
+```powershell
+.venv\Scripts\python -m kenai.gpu_guard runs/fineweb-medium --limit 92 --pid <training process ID>
+```
+
+The venv's `python.exe` starts a second Python process that does the work; pass that child's ID (`Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Select ProcessId,ParentProcessId,CommandLine`). On the RTX 3060 the card stayed at 69–74 °C under full load. To keep the PC awake while training, run `powercfg /change standby-timeout-ac 0` (restore later with your previous value, for example `30`).
 
 ## Explore the implementation
 
@@ -278,9 +307,15 @@ On RTX 30-series or newer cards, add `--precision bf16 --attention fused`; both 
 | [prepare.py](kenai/prepare.py) | Combining your writing into a training corpus. |
 | [bpe.py](kenai/bpe.py) | Learning byte-pair merges and encoding text into word pieces. |
 | [dataset.py](kenai/dataset.py) | Holding out documents, training the tokenizer, and writing token files. |
-| [playground.py](kenai/playground.py) | A local web page for trying prompts on one or more checkpoints: `python -m kenai.playground runs/fineweb-medium/best.pt`. |
+| [playground.py](kenai/playground.py) | A local web page for trying prompts on one or more checkpoints. |
+| [inference.py](kenai/inference.py) | Loading checkpoints for serving, and reloading them when the file changes. |
+| [chat.py](kenai/chat.py) | Turning chat messages into tokens, with a mask for training on assistant replies. |
+| [serve.py](kenai/serve.py) | An OpenAI-style HTTP API for other programs. |
+| [bench.py](kenai/bench.py) | Timing training steps under each precision and attention setting. |
+| [gpu_guard.py](kenai/gpu_guard.py) | Stopping training cleanly when an NVIDIA GPU gets too hot. |
+| [runtime.py](kenai/runtime.py) | Choosing CPU, MPS, or CUDA, and the CPU thread count. |
 
-The tests check causal attention, gradient flow, learning a small pattern, tokenizer round trips, checkpoint loading, CPU resumption, and corpus integrity.
+The tests check causal attention, gradient flow, learning a small pattern, tokenizer round trips, special tokens, architecture options, cached generation, learning-rate schedules, checkpoint loading, exact resumption, stopping with a `STOP` file, and corpus integrity.
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
